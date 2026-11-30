@@ -72,7 +72,16 @@ def get_or_create_dm(
     )
     existing = db.execute(stmt).scalar_one_or_none()
     if existing:
-        return db.get(ChatConversation, existing), []
+        conv = db.get(ChatConversation, existing)
+        # DMs opened by a super admin used to be saved with no org, which
+        # kept them out of the super admin's per-org inbox. Repair on reopen.
+        if conv.organization_id is None:
+            org_id = organization_id or _resolve_dm_org(db, a, b)
+            if org_id is not None:
+                conv.organization_id = org_id
+                db.commit()
+                db.refresh(conv)
+        return conv, []
 
     # Stamp organization_id on the fresh DM row. Previously this insert left
     # org NULL on every DM, so all DM rows were tenant-unidentified — that
@@ -81,10 +90,10 @@ def get_or_create_dm(
     # the endpoint; here we just record the resolved tenant.
     org_id = organization_id
     if org_id is None:
-        # Best-effort fallback when an internal caller forgot to pass it.
-        # Use the initiating user's org (peer is same-tenant by construction
-        # at the endpoint layer, so either side works).
-        org_id = _resolve_user_org(db, a)
+        # The caller has no org (super admin, or an internal helper). Take
+        # the org from whichever member has one; checking only the lower id
+        # missed it whenever that was the super admin.
+        org_id = _resolve_dm_org(db, a, b)
 
     conv = ChatConversation(type="dm", created_by=a, organization_id=org_id)
     db.add(conv)
@@ -168,6 +177,12 @@ def _resolve_user_org(db: Session, user_id: int) -> Optional[int]:
         return int(row[0]) if row and row[0] is not None else None
     except Exception:
         return None
+
+
+def _resolve_dm_org(db: Session, a: int, b: int) -> Optional[int]:
+    """Org for a DM: the first member that belongs to one, else None
+    (two super admins)."""
+    return _resolve_user_org(db, a) or _resolve_user_org(db, b)
 
 
 def get_general_conversation(
