@@ -90,6 +90,26 @@ def _default_account_id(db: Session, organization_id: int, purpose: str) -> Opti
     return int(row[0]) if row and row[0] is not None else None
 
 
+def event_enabled(db: Session, organization_id: int, purpose: str = "clawback") -> bool:
+    """False only when an admin turned this feature off for WhatsApp in
+    Settings > Channels > Events (`chn_event_switches`, owned by the channel
+    service). If the table is not there yet, the feature counts as on."""
+    from app.whatsapp_layer.models import EventSwitch
+    if purpose == DEFAULT_PURPOSE:
+        return True
+    try:
+        row = (db.query(EventSwitch.enabled)
+               .filter(EventSwitch.organization_id == organization_id,
+                       EventSwitch.purpose == purpose,
+                       EventSwitch.channel_type == CHANNEL_TYPE)
+               .first())
+    except SQLAlchemyError as exc:
+        logger.warning("chn_event_switches lookup failed (org %s, purpose %s): %s",
+                       organization_id, purpose, exc)
+        return True
+    return row is None or bool(row[0])
+
+
 def get_active_account(db: Session, organization_id: int, purpose: str = "clawback",
                        account_id: Optional[int] = None) -> Optional[WhatsAppProviderAccount]:
     """The account to send from (channels contract §2.5):

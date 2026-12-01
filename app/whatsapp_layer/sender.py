@@ -105,6 +105,16 @@ def skip_reason_for(*, settings, account, template, user: Optional[Dict],
     return None
 
 
+EVENT_OFF = "event_off"
+
+
+def _event_off(db: Session, log: L) -> bool:
+    """Clawback messages are switched off in Settings > Channels > Events.
+    Test messages ("Send test") still go out."""
+    from app.whatsapp_layer import accounts as acct_svc
+    return log.kind != "test" and not acct_svc.event_enabled(db, log.organization_id, "clawback")
+
+
 def apply_prechecks(db: Session, log: L, *, settings, account, template, user: Optional[Dict],
                     check_org_enabled: bool = False) -> None:
     """Render the body and decide queued vs skipped for a fresh log."""
@@ -117,6 +127,8 @@ def apply_prechecks(db: Session, log: L, *, settings, account, template, user: O
         settings=settings, account=account, template=template, user=user,
         opted_out=is_opted_out(db, log.organization_id, (user or {}).get("phone_e164")),
         check_org_enabled=check_org_enabled)
+    if reason is None and _event_off(db, log):
+        reason = EVENT_OFF
     if reason:
         mark_skipped(log, reason)
     else:
@@ -154,6 +166,11 @@ def send_log(db: Session, log_id: int, now: Optional[datetime] = None) -> Option
     now = now or datetime.utcnow()
     log = db.query(L).filter(L.id == log_id).first()
     if log is None or log.status != "queued":
+        return log
+    # Queued before the switch was turned off: skip rather than send.
+    if _event_off(db, log):
+        mark_skipped(log, EVENT_OFF)
+        db.commit()
         return log
 
     # The account chosen when the log was queued, if it is still usable;

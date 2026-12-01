@@ -7,7 +7,7 @@ uses the generic type so the pure-SQLite unit tests can create the tables.
 import logging
 
 from sqlalchemy import (
-    JSON, BigInteger, Column, Date, DateTime, Index, Integer, LargeBinary,
+    JSON, BigInteger, Boolean, Column, Date, DateTime, Index, Integer, LargeBinary,
     String, Text, UniqueConstraint, func,
 )
 
@@ -74,6 +74,25 @@ class ChannelDefault(Base):
 
     __table_args__ = (
         UniqueConstraint("organization_id", "purpose", "channel_type", name="uq_chn_default"),
+    )
+
+
+class EventSwitch(Base):
+    """Read-only mirror of the channel service's `chn_event_switches`
+    (Settings > Channels > Events): a row with enabled=0 means the feature
+    does not send on that channel type. No row means on."""
+    __tablename__ = "chn_event_switches"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    organization_id = Column(Integer, nullable=False)
+    purpose = Column(String(40), nullable=False)
+    channel_type = Column(String(10), nullable=False)  # whatsapp | email
+    enabled = Column(Boolean, nullable=False, default=True)
+    updated_by = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "purpose", "channel_type", name="uq_chn_event_switch"),
     )
 
 

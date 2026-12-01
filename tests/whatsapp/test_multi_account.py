@@ -210,6 +210,68 @@ def test_send_skips_when_every_account_is_deleted(two_accounts):
     assert sent == []
 
 
+# --- Events switch (Settings > Channels > Events) -----------------------------
+
+def _switch(db, purpose="clawback", enabled=False, org=ORG, channel_type="whatsapp"):
+    from app.whatsapp_layer.models import EventSwitch
+    db.add(EventSwitch(organization_id=org, purpose=purpose, channel_type=channel_type, enabled=enabled))
+    db.commit()
+
+
+def test_event_enabled_defaults_on_and_reads_the_switch(wa_db):
+    assert acct_svc.event_enabled(wa_db, ORG) is True
+    _switch(wa_db, enabled=False)
+    _switch(wa_db, purpose="campaigns", enabled=False, org=OTHER_ORG)
+    _switch(wa_db, purpose="workflows", enabled=False, channel_type="email")
+    assert acct_svc.event_enabled(wa_db, ORG, "clawback") is False
+    assert acct_svc.event_enabled(wa_db, ORG, "campaigns") is True
+    assert acct_svc.event_enabled(wa_db, ORG, "workflows") is True     # email switch only
+    assert acct_svc.event_enabled(wa_db, ORG, "default") is True
+
+
+def test_clawback_switched_off_skips_new_reminders(two_accounts):
+    db, first, second, sent = two_accounts
+    _switch(db)
+    E.evaluate_org_reminders(db, ORG, [_item(1, 7)], NOW)
+    assert db.query(L).one().skip_reason == "event_off"
+    assert sent == []
+
+
+def test_clawback_switched_off_skips_already_queued_logs(two_accounts):
+    db, first, second, sent = two_accounts
+    tpl = db.query(T).filter(T.approval_status == "approved").first()
+    log = L(organization_id=ORG, kind="manual", idempotency_key="k-off", status="queued",
+            account_id=second.id, provider="omnichannel", template_id=tpl.id,
+            template_name=tpl.name, phone_e164="+919876543210", params={})
+    db.add(log)
+    db.commit()
+    _switch(db)
+    sender.send_log(db, log.id)
+    assert (log.status, log.skip_reason) == ("skipped", "event_off")
+    assert sent == []
+
+
+def test_test_messages_still_send_when_clawback_is_off(two_accounts):
+    db, first, second, sent = two_accounts
+    tpl = db.query(T).filter(T.approval_status == "approved").first()
+    log = L(organization_id=ORG, kind="test", idempotency_key="k-test", status="queued",
+            account_id=first.id, provider="omnichannel", template_id=tpl.id,
+            template_name=tpl.name, phone_e164="+919876543210", params={})
+    db.add(log)
+    db.commit()
+    _switch(db)
+    sender.send_log(db, log.id)
+    assert log.status == "submitted"
+    assert sent == [first.base_url]
+
+
+def test_switched_back_on_sends_again(two_accounts):
+    db, first, second, sent = two_accounts
+    _switch(db, enabled=True)
+    E.evaluate_org_reminders(db, ORG, [_item(1, 7)], NOW)
+    assert db.query(L).one().status == "submitted"
+
+
 # --- Webhooks per account -----------------------------------------------------
 
 @pytest.fixture
@@ -232,7 +294,7 @@ def web(monkeypatch):
     Base.metadata.create_all(engine, tables=[
         mdl.__table__ for mdl in (m.WhatsAppProviderAccount, m.WhatsAppTemplate,
                                   m.WhatsAppMessageLog, m.WhatsAppWebhookEvent,
-                                  m.WhatsAppOptOut, m.ChannelDefault)])
+                                  m.WhatsAppOptOut, m.ChannelDefault, m.EventSwitch)])
     db = sessionmaker(bind=engine, expire_on_commit=False, future=True)()
     monkeypatch.setattr("app.whatsapp_layer.campaign_forward.forward", lambda *a, **k: None)
     app = FastAPI()
