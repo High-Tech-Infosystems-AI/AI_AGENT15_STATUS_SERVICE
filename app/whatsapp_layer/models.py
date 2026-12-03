@@ -44,11 +44,36 @@ class WhatsAppProviderAccount(Base):
     created_by = Column(Integer, nullable=True)
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
     updated_by = Column(Integer, nullable=True)
+    # Soft delete (channels contract §2.1): a deleted account also gets
+    # status='disabled' and every reader excludes it.
+    deleted_at = Column(DateTime, nullable=True)
 
+    # Any number of accounts per org (v27_whatsapp_multi_account.sql dropped
+    # uq_wa_acct_org_provider).
     __table_args__ = (
-        UniqueConstraint("organization_id", "provider", name="uq_wa_acct_org_provider"),
         UniqueConstraint("webhook_token", name="uq_wa_acct_webhook_token"),
         Index("idx_wa_acct_status", "status"),
+        Index("idx_wa_acct_org", "organization_id", "status"),
+    )
+
+
+class ChannelDefault(Base):
+    """Read-only mirror of the channel service's `chn_channel_defaults`
+    (channels contract §2.3): which account each purpose uses. The channel
+    service is the only writer; this service only reads it to resolve the
+    sending account (§2.5)."""
+    __tablename__ = "chn_channel_defaults"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    organization_id = Column(Integer, nullable=False)
+    purpose = Column(String(40), nullable=False)
+    channel_type = Column(String(10), nullable=False)  # whatsapp | email
+    account_id = Column(Integer, nullable=False)
+    updated_by = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "purpose", "channel_type", name="uq_chn_default"),
     )
 
 
@@ -61,9 +86,22 @@ class WhatsAppTemplate(Base):
     name = Column(String(512), nullable=False)
     language = Column(String(16), nullable=False, server_default="en_US")
     category = Column(String(20), nullable=False, server_default="UTILITY")
+    # Sub-type (v31): DEFAULT | CATALOGUE | CALLING_PERMISSION_REQUEST | OTP
+    template_type = Column(String(32), nullable=True)
     purpose = Column(String(32), nullable=False, server_default="generic")
+    # v31: NUMBER ({{1}}) | NAME ({{name}}); NULL = worked out from the body.
+    variable_type = Column(String(8), nullable=True)
+    # NONE | TEXT | IMAGE | VIDEO | DOCUMENT | LOCATION | CAROUSEL
     header_format = Column(String(10), nullable=False, server_default="NONE")
     header_text = Column(String(255), nullable=True)
+    # v31 editor sections (shapes in docs/TEMPLATES_CONTRACT.md).
+    header_media = Column(JSON, nullable=True)
+    header_sample_values = Column(JSON, nullable=True)
+    limited_time_offer = Column(JSON, nullable=True)
+    carousel_cards = Column(JSON, nullable=True)
+    auth_config = Column(JSON, nullable=True)
+    custom_validity_period = Column(Integer, nullable=False, server_default="0")
+    validity_period_seconds = Column(Integer, nullable=True)
     body_text_named = Column(Text, nullable=False)
     body_text_positional = Column(Text, nullable=True)
     footer_text = Column(String(255), nullable=True)
@@ -77,6 +115,9 @@ class WhatsAppTemplate(Base):
     approval_status = Column(String(20), nullable=False, server_default="draft")
     rejection_reason = Column(Text, nullable=True)
     previous_category = Column(String(20), nullable=True)
+    # v32: Meta quality rating from message_template_quality_update
+    # (GREEN | YELLOW | RED | UNKNOWN); NULL = never reported.
+    quality_score = Column(String(16), nullable=True)
     approval_override_by = Column(Integer, nullable=True)
     approval_override_reason = Column(String(500), nullable=True)
     approval_override_at = Column(DateTime, nullable=True)
@@ -95,6 +136,7 @@ class WhatsAppTemplate(Base):
     __table_args__ = (
         Index("idx_wa_tpl_org_purpose", "organization_id", "purpose", "approval_status"),
         Index("idx_wa_tpl_status", "approval_status"),
+        Index("idx_wa_tpl_org_created", "organization_id", "created_at"),
     )
 
 

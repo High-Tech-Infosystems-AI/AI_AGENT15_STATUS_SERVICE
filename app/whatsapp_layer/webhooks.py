@@ -1,11 +1,16 @@
 """Inbound provider webhooks: store the raw event, then map what we understand.
 
-# UNCONFIRMED: the vendor has not documented the webhook payload (plan §4.4
-# #3/#4). The provider adapter maps Meta Cloud API-style payloads; matching a
-# status to our log is best-effort, in this order:
-#   1. provider_message_id (wamid)
-#   2. campaignName (= our correlation_id "cbk_<log_id>") / batchId (= provider_ref)
-#   3. recipient phone + the most recent submitted/sent log within 24 h
+Omnichannel forwards Meta's WhatsApp Business webhook body unchanged
+(CONFIRMED on staging for message statuses, template status updates and
+Flow alerts; see OmnichannelProvider.parse_webhook). Template status /
+quality / category changes go through template_status.apply_change (the
+same path as the polling sync); Flow alerts through flow_alerts.handle.
+
+Matching a message status to our log, in this order:
+  1. provider_message_id (wamid)
+  2. campaignName (= our correlation_id "cbk_<log_id>") / batchId (= provider_ref,
+     also read from biz_opaque_callback_data.batch_id)
+  3. recipient phone + the most recent submitted/sent log within 24 h
 """
 from __future__ import annotations
 
@@ -14,12 +19,12 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.whatsapp_layer import sender
 from app.whatsapp_layer.models import (
-    WhatsAppMessageLog as L, WhatsAppProviderAccount as A, WhatsAppTemplate as T,
-    WhatsAppWebhookEvent,
+    WhatsAppMessageLog as L, WhatsAppProviderAccount as A, WhatsAppWebhookEvent,
 )
 from app.whatsapp_layer.providers.base import WebhookEvent
 
@@ -32,7 +37,9 @@ _DROP_HEADERS = {"authorization", "cookie", "x-internal-token"}
 def find_account(db: Session, provider: str, webhook_token: str) -> Optional[A]:
     if not webhook_token:
         return None
-    return (db.query(A).filter(A.webhook_token == webhook_token, A.provider == provider)
+    # A deleted account's token no longer identifies anything.
+    return (db.query(A).filter(A.webhook_token == webhook_token, A.provider == provider,
+                               A.deleted_at.is_(None))
             .first())
 
 
@@ -55,9 +62,9 @@ def store_event(db: Session, account: A, headers: Dict[str, str], raw: bytes) ->
     return ev
 
 
-def _match_log(db: Session, account: A, ev: WebhookEvent, at: datetime) -> Optional[L]:
+def _match_log_exact(db: Session, account: A, ev: WebhookEvent) -> Optional[L]:
+    """Our log for this event by wamid, correlation id or batch id; no phone guess."""
     base = db.query(L).filter(L.organization_id == account.organization_id)
-    # UNCONFIRMED: matching keys depend on the (undocumented) payload.
     if ev.provider_message_id:
         log = base.filter(L.provider_message_id == ev.provider_message_id).first()
         if log:
@@ -70,9 +77,30 @@ def _match_log(db: Session, account: A, ev: WebhookEvent, at: datetime) -> Optio
         log = base.filter(L.provider_ref == str(ev.batch_id)).first()
         if log:
             return log
-    if ev.recipient:
+    return None
+
+
+def _match_log(db: Session, account: A, ev: WebhookEvent, at: datetime) -> Optional[L]:
+    base = db.query(L).filter(L.organization_id == account.organization_id)
+    if ev.provider_message_id:
+        log = base.filter(L.provider_message_id == ev.provider_message_id).first()
+        if log:
+            return log
+    if ev.campaign_name:
+        log = base.filter(L.correlation_id == ev.campaign_name).first()
+        if log:
+            return log
+    if ev.batch_id:
+        log = base.filter(L.provider_ref == str(ev.batch_id)).first()
+        if log:
+            return log
+    # A status with a batch id belongs to whoever sent that batch: when it isn't
+    # ours (a campaign send) the phone guess would mark an unrelated message.
+    if ev.recipient and not ev.batch_id:
         phone = "+" + "".join(ch for ch in ev.recipient if ch.isdigit())
+        # Same org may send from several accounts: only this account's logs.
         log = (base.filter(L.phone_e164 == phone,
+                           or_(L.account_id == account.id, L.account_id.is_(None)),
                            L.status.in_(("submitted", "sent", "delivered")),
                            L.submitted_at >= at - timedelta(hours=24))
                .order_by(L.submitted_at.desc(), L.id.desc()).first())
@@ -86,7 +114,8 @@ def _match_log(db: Session, account: A, ev: WebhookEvent, at: datetime) -> Optio
 
 def apply_events(db: Session, account: A, events: List[WebhookEvent]) -> List[int]:
     """Apply parsed events; returns the ids of logs that changed."""
-    from app.whatsapp_layer import alerts
+    from app.whatsapp_layer import flow_alerts
+    from app.whatsapp_layer import template_status as TS
     changed: List[int] = []
     now = datetime.utcnow()
     for ev in events:
@@ -106,31 +135,24 @@ def apply_events(db: Session, account: A, events: List[WebhookEvent]) -> List[in
                 ok = sender.advance_status(log, ev.status, at)
             if ok:
                 changed.append(log.id)
-        elif ev.kind == "template_status" and ev.status:
-            q = db.query(T).filter(T.organization_id == account.organization_id,
-                                   T.deleted_at.is_(None))
-            tpl = None
-            if ev.provider_template_id:
-                tpl = q.filter(T.provider_template_id == ev.provider_template_id).first()
-            if tpl is None and ev.template_name:
-                tq = q.filter(T.name == ev.template_name)
-                if ev.template_language:
-                    tq = tq.filter(T.language == ev.template_language)
-                tpl = tq.first()
-            if tpl is None or tpl.approval_status == ev.status:
+        elif ev.kind in ("template_status", "template_quality", "template_category"):
+            tpl = TS.find_template(db, account, ev.provider_template_id, ev.template_name,
+                                   ev.template_language)
+            if tpl is None:
+                logger.info("Webhook: %s for unknown template %s (%s)", ev.kind,
+                            ev.template_name, ev.provider_template_id)
                 continue
-            tpl.approval_status = ev.status
-            if ev.status == "rejected":
-                tpl.rejection_reason = ev.reason or tpl.rejection_reason
-            tpl.last_synced_at = now
-            logger.info("Webhook: template %s (%s) → %s", tpl.id, tpl.name, ev.status)
-            if ev.status == "rejected":
-                db.commit()
-                alerts.notify_org_admins(
-                    db, account.organization_id,
-                    title="WhatsApp template rejected",
-                    message=f"Template '{tpl.name}' was rejected: {tpl.rejection_reason or 'no reason given'}.",
-                    dedupe_key=f"template_rejected:{tpl.id}", event="alert_template_rejected")
+            notice = None
+            if ev.kind == "template_category" and (ev.event or "").startswith("CORRECT_CATEGORY:"):
+                notice = ev.event.split(":", 1)[1]
+            TS.apply_change(db, tpl, TS.TemplateChange(
+                status=ev.status if ev.kind == "template_status" else None,
+                event=ev.event, reason=ev.reason,
+                category=ev.category if ev.kind == "template_category" else None,
+                previous_category=ev.previous_category,
+                quality_score=ev.quality_score, category_notice=notice, source="webhook"))
+        elif ev.kind == "flow_event":
+            flow_alerts.handle(db, account, ev)
     db.commit()
     return changed
 
@@ -143,6 +165,13 @@ def process(db: Session, account: A, headers: Dict[str, str], raw: bytes) -> Non
     try:
         # Non-JSON bodies are kept raw on the row and yield no events.
         events = get_provider(account.provider).parse_webhook(headers, ev_row.body)
+        try:
+            from app.whatsapp_layer import campaign_forward
+            campaign_forward.forward(
+                account.organization_id, headers, raw, events,
+                owned=lambda ev: _match_log_exact(db, account, ev) is not None)
+        except Exception as exc:  # forwarding must never block our own processing
+            logger.warning("Campaign forward skipped: %s", exc)
         changed = apply_events(db, account, events)
         ev_row.processed = 1
         ev_row.matched_log_ids = changed or None

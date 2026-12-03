@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Annotated, Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -19,10 +19,12 @@ from app.dependencies.tenant_auth import AuthCtx, get_auth_ctx, resolve_read_org
 from app.whatsapp_layer import accounts as acct_svc, templates_service as ts
 from app.whatsapp_layer import variables as V
 from app.whatsapp_layer.api.common import get_scoped, paginate, unprocessable, write_org
-from app.whatsapp_layer.models import WhatsAppTemplate as T
+from app.whatsapp_layer.models import WhatsAppProviderAccount as A, WhatsAppTemplate as T
 from app.whatsapp_layer.providers.base import ProviderError, ProviderUnsupported
 from app.whatsapp_layer.providers.registry import get_provider
-from app.whatsapp_layer.schemas import TemplateApprove, TemplatePreview, TemplateWrite
+from app.whatsapp_layer.schemas import (
+    TemplateApprove, TemplateDraftPreview, TemplatePreview, TemplateWrite,
+)
 
 logger = logging.getLogger("app_logger")
 router = APIRouter()
@@ -32,17 +34,37 @@ MANAGE = "whatsapp_templates.manage"
 
 
 def _body_data(body: TemplateWrite) -> Dict[str, Any]:
-    data = body.model_dump(exclude={"organization_id"})
-    data["buttons"] = [b for b in (data.get("buttons") or [])]
-    data["header_format"] = (data.get("header_format") or "NONE").upper()
-    data["category"] = (data.get("category") or "UTILITY").upper()
-    data["sample_values"] = {k: v for k, v in (data.get("sample_values") or {}).items()
-                             if v is not None}
-    return data
+    """Request body → normalised editor dict (enums upper-cased, sections the
+    category / header type does not use dropped)."""
+    data = body.model_dump(exclude={"organization_id", "account_id", "values"})
+    return ts.normalise(data)
 
 
 def _out(db: Session, tpl: T) -> Dict[str, Any]:
     return ts.serialize(tpl, ts.in_use_counts(db, [tpl.id]).get(tpl.id, 0))
+
+
+def _account_for(db: Session, org: Optional[int], account_id: Optional[int]):
+    """Templates belong to one WhatsApp account (channels contract §5.1). An
+    explicit `account_id` must be a non-deleted account of the org (404
+    otherwise); when omitted, the org's clawback account (§2.5), falling back
+    to any account of the org so drafts still attach before a token exists."""
+    if account_id is not None:
+        account = acct_svc.live_accounts(db).filter(A.id == int(account_id)).first()
+        if account is None or (org is not None and int(account.organization_id) != int(org)):
+            raise HTTPException(404, "WhatsApp account not found")
+        return account
+    if org is None:
+        return None
+    return acct_svc.resolve_or_any(db, org, purpose="clawback")
+
+
+def _template_account(db: Session, tpl: T):
+    """The usable account a template is sent to the provider through: its own
+    account when it has one, else the org's clawback account."""
+    if tpl.account_id:
+        return acct_svc.get_active_account(db, tpl.organization_id, account_id=tpl.account_id)
+    return acct_svc.get_active_account(db, tpl.organization_id, purpose="clawback")
 
 
 def _check_name(db: Session, org: int, account_id: Optional[int], data: Dict[str, Any],
@@ -58,28 +80,135 @@ def list_variables(ctx: AuthCtx = Depends(get_auth_ctx)):
     return V.VARIABLES
 
 
+def _parse_dt(value: Optional[str], field: str) -> Optional[datetime]:
+    """ISO date/datetime, or BroadNet's DD-MM-YYYY HH:mm:ss.SSS."""
+    if not value:
+        return None
+    v = value.strip()
+    for fmt in ("%d-%m-%Y %H:%M:%S.%f", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(v, fmt)
+        except ValueError:
+            pass
+    try:
+        dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        unprocessable([{"field": field, "message": "Use an ISO datetime, e.g. 2026-03-02T05:30:00"}])
+    if dt.tzinfo is not None:
+        from datetime import timezone
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+@router.get("/templates/options")
+def template_options(ctx: AuthCtx = Depends(get_auth_ctx)):
+    """Enums and limits for the template editor."""
+    ctx.require(VIEW)
+    return ts.template_options()
+
+
 @router.get("/templates")
 def list_templates(purpose: Optional[str] = Query(None),
                    approval_status: Optional[str] = Query(None),
                    search: Optional[str] = Query(None),
                    page: int = Query(1, ge=1), limit: int = Query(25, ge=1, le=100),
                    organization_id: Optional[int] = Query(None),
-                   ctx: AuthCtx = Depends(get_auth_ctx), db: Session = Depends(get_db)):
+                   account_id: Optional[int] = Query(None),
+                   ctx: AuthCtx = Depends(get_auth_ctx), db: Session = Depends(get_db),
+                   from_date: Annotated[Optional[str], Query(alias="from")] = None,
+                   to_date: Annotated[Optional[str], Query(alias="to")] = None,
+                   name: Annotated[Optional[str], Query()] = None,
+                   status: Annotated[Optional[str], Query()] = None,
+                   language: Annotated[Optional[str], Query()] = None,
+                   category: Annotated[Optional[str], Query()] = None,
+                   template_type: Annotated[Optional[str], Query()] = None):
+    """Every template of the org, or of one WhatsApp account when
+    `account_id` is given. Drafts not yet tied to an account are always listed.
+    Filters (BroadNet filter modal): from/to on created_at, name (contains),
+    status, language, category, template_type."""
     ctx.require(VIEW)
     org = resolve_read_org(organization_id, ctx)
     q = db.query(T).filter(T.deleted_at.is_(None))
     if org is not None:
         q = q.filter(T.organization_id == org)
+    if account_id is not None:
+        account = _account_for(db, org, account_id)
+        q = q.filter(or_(T.account_id == account.id, T.account_id.is_(None)))
     if purpose:
         q = q.filter(T.purpose == purpose)
-    if approval_status:
-        q = q.filter(T.approval_status == approval_status)
+    status = status or approval_status
+    if status:
+        q = q.filter(T.approval_status == status.strip().lower())
     if search:
         like = f"%{search.strip()}%"
         q = q.filter(or_(T.name.like(like), T.body_text_named.like(like)))
+    if name:
+        q = q.filter(T.name.like(f"%{name.strip()}%"))
+    if language:
+        q = q.filter(T.language == language.strip())
+    if category:
+        q = q.filter(T.category == category.strip().upper())
+    if template_type:
+        tt = template_type.strip().upper().replace(" ", "_")
+        if tt == "UTILITY_DEFAULT":
+            q = q.filter(T.category == "UTILITY", or_(T.template_type == "DEFAULT",
+                                                      T.template_type.is_(None)))
+        elif tt in ("DEFAULT", "OTP"):
+            implicit = "AUTHENTICATION" if tt == "OTP" else None
+            cond = T.template_type == tt
+            if implicit:
+                cond = or_(cond, (T.template_type.is_(None)) & (T.category == implicit))
+            else:
+                cond = or_(cond, (T.template_type.is_(None)) & (T.category != "AUTHENTICATION"))
+            q = q.filter(cond)
+        else:
+            q = q.filter(T.template_type == tt)
+    start, end = _parse_dt(from_date, "from"), _parse_dt(to_date, "to")
+    if start:
+        q = q.filter(T.created_at >= start)
+    if end:
+        q = q.filter(T.created_at <= end)
     rows, pagination = paginate(q.order_by(T.name.asc(), T.version.desc()), page, limit)
     counts = ts.in_use_counts(db, [r.id for r in rows])
     return {"data": [ts.serialize(r, counts.get(r.id, 0)) for r in rows], "pagination": pagination}
+
+
+@router.post("/templates/validate")
+def validate_template(body: TemplateWrite, for_submit: bool = Query(False),
+                      ctx: AuthCtx = Depends(get_auth_ctx)):
+    """Check an unsaved editor payload: `errors` block saving (or submitting
+    when `for_submit`), `warnings` never block."""
+    ctx.require(VIEW)
+    data = _body_data(body)
+    return {"valid": not ts.validate_template(data, for_submit=for_submit),
+            "errors": ts.validate_template(data, for_submit=for_submit),
+            "warnings": ts.template_warnings(data)}
+
+
+@router.post("/templates/preview")
+def preview_draft(body: TemplateDraftPreview, ctx: AuthCtx = Depends(get_auth_ctx)):
+    """Preview an unsaved editor payload (same shape as the saved preview)."""
+    ctx.require(VIEW)
+    return ts.preview_of(_body_data(body), body.values)
+
+
+@router.post("/templates/media")
+async def upload_media(file: UploadFile = File(...),
+                       media_type: Optional[str] = Form(None),
+                       organization_id: Optional[int] = Query(None),
+                       ctx: AuthCtx = Depends(get_auth_ctx)):
+    """Upload a header / carousel file; put the returned object in
+    `header_media` or `carousel_cards[].media`."""
+    ctx.require(MANAGE)
+    org = write_org(organization_id, None, ctx)
+    data = await file.read()
+    try:
+        return ts.upload_media(org, data, file.content_type or "", file.filename or "upload",
+                               media_type)
+    except ts.MediaError as exc:
+        unprocessable([{"field": "file", "message": str(exc)}])
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc))
 
 
 @router.get("/templates/{template_id}")
@@ -91,12 +220,13 @@ def get_template(template_id: int, ctx: AuthCtx = Depends(get_auth_ctx),
 
 @router.post("/templates")
 def create_template(body: TemplateWrite, organization_id: Optional[int] = Query(None),
+                    account_id: Optional[int] = Query(None),
                     ctx: AuthCtx = Depends(get_auth_ctx), db: Session = Depends(get_db)):
     ctx.require(MANAGE)
     org = write_org(organization_id, body.organization_id, ctx)
     data = _body_data(body)
     unprocessable(ts.validate_template(data, for_submit=False))
-    account = acct_svc.get_any_account(db, org)
+    account = _account_for(db, org, account_id if account_id is not None else body.account_id)
     _check_name(db, org, account.id if account else None, data)
     tpl = T(organization_id=org, account_id=account.id if account else None,
             approval_status="draft", is_active=1, version=1, base_name=data["name"],
@@ -165,11 +295,16 @@ def submit_template(template_id: int, ctx: AuthCtx = Depends(get_auth_ctx),
     if tpl.approval_status not in ts.EDITABLE_STATUSES:
         raise HTTPException(409, "Only draft or rejected templates can be submitted; create a new version")
     unprocessable(ts.validate_template(ts.template_data(tpl), for_submit=True))
-    account = acct_svc.get_active_account(db, tpl.organization_id)
+    account = _template_account(db, tpl)
     if account is None:
-        raise HTTPException(409, "Connect an active WhatsApp account before submitting templates")
+        raise HTTPException(409, "Connect an active WhatsApp account before submitting templates"
+                            if not tpl.account_id else
+                            "This template's WhatsApp account is not active")
     try:
         ts.submit(db, tpl, account, ctx.user_id)
+    except ts.MediaError as exc:
+        db.rollback()
+        unprocessable([{"field": "header_media", "message": str(exc)}])
     except ProviderError as exc:
         db.rollback()
         if exc.auth_error:
@@ -210,9 +345,7 @@ def preview_template(template_id: int, body: Optional[TemplatePreview] = None,
                      ctx: AuthCtx = Depends(get_auth_ctx), db: Session = Depends(get_db)):
     ctx.require(VIEW)
     tpl = get_scoped(db, T, template_id, ctx)
-    return ts.render_preview(tpl.header_format, tpl.header_text, tpl.body_text_named,
-                             tpl.footer_text, tpl.buttons, (body.values if body else None),
-                             tpl.sample_values)
+    return ts.preview_of(tpl, body.values if body else None)
 
 
 @router.delete("/templates/{template_id}", status_code=204)
@@ -224,7 +357,7 @@ def delete_template(template_id: int, ctx: AuthCtx = Depends(get_auth_ctx),
         raise HTTPException(409, "Template is used by notification rules")
     if tpl.provider_template_id and tpl.account_id:
         # Best effort; the provider delete API is UNCONFIRMED (doc §3.27 missing).
-        account = acct_svc.get_active_account(db, tpl.organization_id)
+        account = _template_account(db, tpl)
         if account is not None:
             try:
                 get_provider(account.provider).delete_template(acct_svc.credentials(account), tpl.name)
