@@ -228,11 +228,38 @@ def handle_event(
 
     Returns: (success, primary_notification_id_or_None, message)
     """
-    # 1. Look up event config
+    # 1. Look up event config (with built-in fallback for per-user campaign AI events)
     event_config = store.get_event_config(db, event_name)
     if not event_config:
-        logger.warning("Unknown or disabled event: %s", event_name)
-        return False, None, f"Event '{event_name}' not found or disabled"
+        builtin = {
+            "email_template_ai_ready": {
+                "default_title_template": "Email template ready: {template_name}",
+                "default_message_template": "Your AI-generated email template \"{template_name}\" has been saved and is ready to review.",
+            },
+            "email_template_ai_failed": {
+                "default_title_template": "Email template generation failed",
+                "default_message_template": "AI generation for \"{template_name}\" failed: {error}",
+            },
+        }.get(event_name)
+        if not builtin:
+            logger.warning("Unknown or disabled event: %s", event_name)
+            return False, None, f"Event '{event_name}' not found or disabled"
+        from types import SimpleNamespace
+        event_config = SimpleNamespace(
+            default_title_template=builtin["default_title_template"],
+            default_message_template=builtin["default_message_template"],
+            target_type="user",
+            target_roles=None,
+            delivery_mode="push",
+            domain_type="campaigns",
+            visibility="private",
+            priority="normal",
+            source_service="campaign-service",
+            banner_expires_hours=None,
+            also_banner=0,
+            banner_title_template=None,
+            banner_message_template=None,
+        )
 
     metadata = data.copy() if data else {}
 
