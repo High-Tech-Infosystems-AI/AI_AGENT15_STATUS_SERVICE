@@ -240,6 +240,15 @@ def handle_event(
                 "default_title_template": "Email template generation failed",
                 "default_message_template": "AI generation for \"{template_name}\" failed: {error}",
             },
+            # Campaign auto-assign (campaign service, one event per recipient user).
+            "candidate_auto_assigned": {
+                "default_title_template": "New candidate for {job_title}",
+                "default_message_template": "{candidate_name} from \"{campaign_name}\" was placed on {job_title} (match score {score}).",
+            },
+            "candidate_needs_review": {
+                "default_title_template": "Candidate to review: {candidate_name}",
+                "default_message_template": "{candidate_name} from \"{campaign_name}\" did not reach the minimum score for any target job. Suggestions: {suggestions}.",
+            },
         }.get(event_name)
         if not builtin:
             logger.warning("Unknown or disabled event: %s", event_name)
