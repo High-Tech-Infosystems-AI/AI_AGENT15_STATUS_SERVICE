@@ -19,7 +19,7 @@ from app.notification_layer import redis_manager
 
 logger = logging.getLogger("app_logger")
 
-MAIL_CHANNEL_PREFIX = "mail:user:"
+MAIL_CHANNEL_PREFIX = redis_manager.channel("mail:user:")
 
 
 def publish_mail_event(user_id: int, event: dict) -> None:

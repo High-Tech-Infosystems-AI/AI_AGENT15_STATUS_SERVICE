@@ -513,7 +513,8 @@ async def ws_notifications_test(websocket: WebSocket, user_id: int = 1):
         # Subscribe to Redis pub/sub for this user + broadcast + banner
         r = redis_manager.get_pubsub_redis()
         pubsub = r.pubsub()
-        pubsub.subscribe(f"notif:user:{user_id}", "notif:broadcast", "notif:banner")
+        pubsub.subscribe(redis_manager.channel(f"notif:user:{user_id}"), redis_manager.channel("notif:broadcast"),
+                         redis_manager.channel("notif:banner"))
 
         loop = asyncio.get_event_loop()
 
@@ -527,7 +528,7 @@ async def ws_notifications_test(websocket: WebSocket, user_id: int = 1):
                     try:
                         payload = json.loads(msg["data"])
                         channel = msg.get("channel", "")
-                        if channel == "notif:banner":
+                        if channel == redis_manager.channel("notif:banner"):
                             # Filter banner events: only forward if this user is a recipient
                             data_field = payload.get("data") if isinstance(payload, dict) else None
                             recipient_ids = None

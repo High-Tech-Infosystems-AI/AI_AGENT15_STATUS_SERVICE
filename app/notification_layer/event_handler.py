@@ -240,7 +240,14 @@ def handle_event(
                 "default_title_template": "Email template generation failed",
                 "default_message_template": "AI generation for \"{template_name}\" failed: {error}",
             },
-            # Campaign auto-assign (campaign service, one event per recipient user).
+            # Campaign intake: ONE notification per received candidate (campaign service
+            # sends `user_ids` as a csv, so each person gets it once). `outcome` is the
+            # placement line, e.g. "Placed on Customer Care Exe (82), PC2 Fresher (71)."
+            "candidate_received": {
+                "default_title_template": "New candidate: {candidate_name}",
+                "default_message_template": "{candidate_name} came in through \"{campaign_name}\". {outcome}",
+            },
+            # Older per-job / per-user events, kept for anything still sending them.
             "candidate_auto_assigned": {
                 "default_title_template": "New candidate for {job_title}",
                 "default_message_template": "{candidate_name} from \"{campaign_name}\" was placed on {job_title} (match score {score}).",
