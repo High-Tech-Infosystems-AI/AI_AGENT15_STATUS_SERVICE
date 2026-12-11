@@ -53,6 +53,14 @@ BUILTIN_EVENTS = {
         "default_message_template": "{candidate_name} – {job_title} ({company_name}): the clawback period "
                                     "ended on {completion_date}. Please verify the completion.",
     },
+    # One digest per org when a sweep moves many cases at once (first run
+    # after deploy, or after downtime) instead of one push per case.
+    "clawback_awaiting_verification_summary": {
+        **_CLAWBACK_ADMINS,
+        "default_title_template": "{count} clawback cases awaiting verification",
+        "default_message_template": "The clawback period has ended for {count} candidates. "
+                                    "Open Check-ins → Awaiting verification to review them.",
+    },
     "clawback_verified": {
         **_CLAWBACK_ADMINS,
         "default_title_template": "Clawback verified: {candidate_name}",

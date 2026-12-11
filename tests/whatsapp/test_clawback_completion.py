@@ -321,6 +321,15 @@ def test_builtin_clawback_events_target_admins():
         assert msg.startswith("Ravi – Sales (Acme): ")
 
 
+def test_builtin_awaiting_summary_event():
+    from app.notification_layer.event_handler import BUILTIN_EVENTS, _render_template
+    ev = BUILTIN_EVENTS["clawback_awaiting_verification_summary"]
+    assert (ev["target_type"], ev["target_roles"], ev["delivery_mode"]) == \
+        ("role", "admin,super_admin", "push")
+    assert _render_template(ev["default_title_template"], {"count": 38}) == \
+        "38 clawback cases awaiting verification"
+
+
 # --- Endpoints -------------------------------------------------------------------
 def _ctx(admin=False, uid=7):
     from app.dependencies.tenant_auth import AuthCtx
