@@ -27,6 +27,7 @@ JOB_INTERVALS: Dict[str, int] = {
     "evaluate_clawback_reminders": 900,
     "evaluate_clawback_digests": 900,
     "mark_missed_health_checks": 3600,
+    "sweep_ended_health_checks": 86400,
     "poll_whatsapp_batches": 300,
     "sync_whatsapp_templates": 900,
     "refresh_whatsapp_account_health": 3600,
@@ -78,6 +79,11 @@ def _digests(db, dispatch=None):
 def _missed(db, *_):
     from app.whatsapp_layer import clawback_engine
     return {"missed": clawback_engine.mark_missed(db)}
+
+
+def _sweep_ended(db, *_):
+    from app.whatsapp_layer import clawback_engine
+    return clawback_engine.sweep_ended_checks(db)
 
 
 def _poll(db, dispatch=None):
@@ -164,6 +170,7 @@ _JOBS: Dict[str, Callable] = {
     "evaluate_clawback_reminders": _reminders,
     "evaluate_clawback_digests": _digests,
     "mark_missed_health_checks": _missed,
+    "sweep_ended_health_checks": _sweep_ended,
     "poll_whatsapp_batches": _poll,
     "sync_whatsapp_templates": _sync_templates,
     "refresh_whatsapp_account_health": _account_health,
@@ -213,6 +220,11 @@ def evaluate_clawback_digests(self):
 @celery_app.task(name="app.whatsapp_layer.tasks.mark_missed_health_checks", bind=True)
 def mark_missed_health_checks(self):
     return _run_locked("mark_missed_health_checks", _missed)
+
+
+@celery_app.task(name="app.whatsapp_layer.tasks.sweep_ended_health_checks", bind=True)
+def sweep_ended_health_checks(self):
+    return _run_locked("sweep_ended_health_checks", _sweep_ended)
 
 
 @celery_app.task(name="app.whatsapp_layer.tasks.poll_whatsapp_batches", bind=True)

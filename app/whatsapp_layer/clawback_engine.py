@@ -9,6 +9,9 @@ Day numbers (contract §0):
   - doj / offer_accepted: day = (today_local − anchor_date) + 1  → anchor = Day 1
   - cooling_end:          day = today_local − completion_date    → completion = Day 0
   - doj rules never fire on/after the completion date; only cooling_end rules do.
+  - From the completion date on, the only rule that may still fire is the
+    one-off "cooling completed" rule (cooling_end, start_day == end_day == 0),
+    on the completion date itself. Verified / closed cases get nothing.
 """
 from __future__ import annotations
 
@@ -155,11 +158,19 @@ def is_rule_due(rule: RuleSpec, day: int, weekday: str) -> bool:
     return False
 
 
+def is_day0_completion_rule(rule: RuleSpec) -> bool:
+    """The one-off "cooling completed" rule: the only rule allowed to fire once
+    a case reaches its completion date (and only on that date)."""
+    return rule.anchor == "cooling_end" and rule.start_day == 0 and rule.end_day == 0
+
+
 def match_rule(rules: Iterable[RuleSpec], anchor: str, day: int,
                weekday: str) -> Optional[RuleSpec]:
     """At most one rule per clawback per day: the highest priority due rule
-    (ties → lowest id)."""
-    due = [r for r in rules if r.is_active and r.anchor == anchor and is_rule_due(r, day, weekday)]
+    (ties → lowest id). On/after the completion date (cooling_end anchor) only
+    the day-0 completion rule qualifies, so nothing repeats after the end."""
+    due = [r for r in rules if r.is_active and r.anchor == anchor and is_rule_due(r, day, weekday)
+           and (anchor != "cooling_end" or is_day0_completion_rule(r))]
     if not due:
         return None
     due.sort(key=lambda r: (-r.priority, r.id or 0))
@@ -169,9 +180,14 @@ def match_rule(rules: Iterable[RuleSpec], anchor: str, day: int,
 def rule_due(rules: Iterable[RuleSpec], item: Dict[str, Any], today: date,
              working_days: Optional[List[str]]) -> Optional[RuleSpec]:
     """The rule a clawback is due on today. Nothing on a non-working day:
-    what falls due then moves to the next working day."""
+    what falls due then moves to the next working day, except the day-0
+    completion rule, which only ever fires on the completion date itself
+    (nothing is sent for a case after its completion date)."""
     if not is_working_day(today, working_days):
         return None
+    if anchor_and_day(item, today)[0] == "cooling_end":
+        anchor, day = anchor_and_day(item, today)
+        return match_rule(rules, anchor, day, weekday_code(today))
     d = today
     for _ in range(7):
         anchor, day = anchor_and_day(item, d)
@@ -250,12 +266,29 @@ def cooling_days(item: Dict[str, Any]) -> int:
 
 
 def completion_date_of(item: Dict[str, Any]) -> Optional[date]:
-    explicit = parse_date(item.get("clawback_completion_date"))
+    explicit = parse_date(item.get("clawback_completion_date") or item.get("completion_date"))
     if explicit:
         return explicit
     joined = parse_date(item.get("joined_at"))
     days = cooling_days(item)
     return joined + timedelta(days=days) if joined and days > 0 else None
+
+
+def is_closed(item: Optional[Dict[str, Any]]) -> bool:
+    """Completed (verified) or closed by an admin: no reminders, no open checks."""
+    if not item:
+        return False
+    return bool(item.get("cooling_period_closed")) or \
+        str(item.get("completion_status") or "").lower() == "verified"
+
+
+def case_ended(item: Optional[Dict[str, Any]], today: date) -> bool:
+    """The case is over for check-ins: not in the active feed (closed, dropped,
+    rejected), verified, or today is on/after its completion date."""
+    if not item or is_closed(item):
+        return True
+    comp = completion_date_of(item)
+    return bool(comp and today >= comp and item.get("status") != "pre_joining")
 
 
 def day_number(anchor: str, today: date, anchor_date: date) -> int:
@@ -268,8 +301,8 @@ def anchor_and_day(item: Dict[str, Any], today: date) -> Tuple[Optional[str], Op
     """Which anchor applies to a clawback on `today`, and its day number.
 
     pre_joining → offer_accepted; joined before completion → doj;
-    on/after completion → cooling_end. Closed clawbacks → (None, None)."""
-    if item.get("cooling_period_closed"):
+    on/after completion → cooling_end. Closed / verified clawbacks → (None, None)."""
+    if is_closed(item):
         return None, None
     joined = parse_date(item.get("joined_at"))
     if item.get("status") == "pre_joining" or not joined:
@@ -664,9 +697,12 @@ def evaluate_org_reminders(db: Session, organization_id: int, items: List[Dict[s
         outgoing: List[Tuple[Dict[str, Any], Any]] = []
         if msg.kind == "batch_reminder":
             template = sender.approved_template_for_purpose(db, organization_id, "recruiter_batch")
+            live = [int(i["candidate_job_id"]) for i in items
+                    if i.get("candidate_job_id") and not case_ended(i, today)]
             overdue = (db.query(H).filter(H.organization_id == organization_id,
                                           H.recruiter_user_id == rid, H.status == "pending",
-                                          H.due_date < today).count())
+                                          H.due_date < today,
+                                          H.candidate_job_id.in_(live)).count() if live else 0)
             send_at = local_to_utc_naive(
                 today, parse_hhmm(min(e["rule"].send_time for e in msg.entries), time(10, 0)),
                 st.timezone)
@@ -800,14 +836,16 @@ def mark_missed(db: Session, now_utc: Optional[datetime] = None) -> int:
     return total
 
 
-CANCEL_CHANGES = {"completed", "rejected", "dropped"}
+CANCEL_CHANGES = {"completed", "verified", "rejected", "dropped"}
+OPEN_STATUSES = ("pending", "missed")
 REFRESH_CHANGES = {"joined", "joined_updated"}
 
 
 def handle_clawback_state_changed(db: Session, data: Dict[str, Any]) -> Dict[str, Any]:
     """`clawback_state_changed` from the job service (contract §3.1).
 
-    completed / rejected / dropped → cancel every pending check.
+    completed / rejected / dropped → cancel every pending AND missed check
+    (a missed check of a finished case is nothing to follow up any more).
     joined / joined_updated → the anchor or dates moved: cancel today's and
     future pending checks that no longer match the rules (the next run
     recreates the right one)."""
@@ -820,17 +858,17 @@ def handle_clawback_state_changed(db: Session, data: Dict[str, Any]) -> Dict[str
     if not cj:
         return {"cancelled": 0, "message": "candidate_job_id missing"}
     cj = int(cj)
-    q = db.query(H).filter(H.candidate_job_id == cj, H.status == "pending")
+    q = db.query(H).filter(H.candidate_job_id == cj)
     if org_id is not None:
         q = q.filter(H.organization_id == int(org_id))
 
     cancelled = 0
     if change in CANCEL_CHANGES:
-        for chk in q.all():
+        for chk in q.filter(H.status.in_(OPEN_STATUSES)).all():
             chk.status, chk.cancelled_reason = "cancelled", change
             cancelled += 1
     elif change in REFRESH_CHANGES:
-        pending = q.all()
+        pending = q.filter(H.status == "pending").all()
         if pending:
             org = int(org_id) if org_id is not None else pending[0].organization_id
             st = get_settings(db, org)
@@ -859,6 +897,45 @@ def handle_clawback_state_changed(db: Session, data: Dict[str, Any]) -> Dict[str
     logger.info("clawback_state_changed candidate_job=%s change=%s → cancelled %d checks",
                 cj, change, cancelled)
     return {"cancelled": cancelled, "message": f"clawback_state_changed handled ({change or 'unknown'})"}
+
+
+def sweep_ended_checks(db: Session, items: Optional[List[Dict[str, Any]]] = None,
+                       now_utc: Optional[datetime] = None) -> Dict[str, int]:
+    """Daily: cancel open (pending / missed) checks that no longer mean anything.
+
+      - the case is not in the job service's active feed any more (closed,
+        verified, rejected, dropped) → cancelled_reason "case_closed";
+      - the case is verified / closed in the feed → "case_closed";
+      - the check is due on/after the case's completion date, except the
+        day-0 completion check on the completion date itself → "period_ended".
+
+    `items` is the active feed for every org (fetched when None). A failed
+    fetch raises, so nothing is cancelled on a job-service outage."""
+    from app.whatsapp_layer import clients
+    from app.whatsapp_layer.models import ClawbackHealthCheck as H
+    if items is None:
+        items = clients.fetch_active_clawbacks().get("items") or []
+    by_cj = {int(i["candidate_job_id"]): i for i in items if i.get("candidate_job_id")}
+    stats = {"cancelled": 0, "case_closed": 0, "period_ended": 0}
+    for chk in db.query(H).filter(H.status.in_(OPEN_STATUSES)).all():
+        item = by_cj.get(int(chk.candidate_job_id))
+        reason = None
+        if item is None or is_closed(item):
+            reason = "case_closed"
+        else:
+            comp = completion_date_of(item)
+            if comp and chk.due_date and chk.due_date >= comp and not (
+                    chk.due_date == comp and chk.anchor == "cooling_end"
+                    and (chk.day_number or 0) == 0):
+                reason = "period_ended"
+        if reason:
+            chk.status, chk.cancelled_reason = "cancelled", reason
+            stats["cancelled"] += 1
+            stats[reason] += 1
+    db.commit()
+    if stats["cancelled"]:
+        logger.info("Clawback sweep cancelled %d checks (%s)", stats["cancelled"], stats)
+    return stats
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ is reported as 422 `[{field, message}]`.
 """
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -242,6 +243,10 @@ class DashboardRecords(_Body):
     sort: Optional[str] = None
     page: int = Field(1, ge=1)
     page_size: int = Field(10, ge=1, le=100)
+    # joined_at | completion_date | completed_on; inclusive range on that date.
+    date_field: Optional[str] = None
+    date_from: Optional[date] = None
+    date_to: Optional[date] = None
 
 
 class HealthCheckRecord(_Body):

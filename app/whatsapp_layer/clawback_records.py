@@ -3,13 +3,16 @@ candidates a number stands for and sends their ids; this filters, searches,
 sorts, groups and pages them. Keys match the dashboard's top filters."""
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 GROUP_BYS = ("candidate", "company", "team", "recruiter", "job")
 DIMENSIONS = ("company", "team", "recruiter", "job")
 SORTS = ("days_left", "joined_new", "joined_old", "name")
 GROUP_SORTS = ("count", "name")
-STATUSES = ("offer_accepted", "in_cooling", "cooling_ended", "completed", "dropped")
+STATUSES = ("offer_accepted", "in_cooling", "cooling_ended", "awaiting_verification", "completed",
+            "dropped")
+DATE_FIELDS = ("joined_at", "completion_date", "completed_on")
 NO_TEAM = ("none", "No team")
 MAX_PAGE_SIZE = 100
 
@@ -26,6 +29,32 @@ def keys_of(case: Dict[str, Any], dim: str) -> List[Key]:
         rid = case.get("recruiter_user_id")
         return [(str(rid) if rid else "none", case["recruiter_name"])]
     return [(str(case["job_id"]), f"{case['job_title']} · {case['company_name']}")]
+
+
+def date_of(case: Dict[str, Any], field: str) -> Optional[date]:
+    """The case's date for the records date filter. `completed_on` is the
+    verified completion date (cooling_period_closed); other cases have none."""
+    if field == "completed_on":
+        raw = case.get("finished_at") if case.get("case_status") == "completed" else None
+    else:
+        raw = case.get(field)
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw)[:10])
+    except ValueError:
+        return None
+
+
+def in_date_range(case: Dict[str, Any], field: Optional[str], date_from: Optional[date],
+                  date_to: Optional[date]) -> bool:
+    """Inclusive range; a case without that date is outside any range."""
+    if not field or (date_from is None and date_to is None):
+        return True
+    d = date_of(case, field)
+    if d is None:
+        return False
+    return (date_from is None or d >= date_from) and (date_to is None or d <= date_to)
 
 
 def _text(case: Dict[str, Any]) -> str:
@@ -94,11 +123,15 @@ def group(cases: List[Dict[str, Any]], dim: str, sort: str) -> List[Dict[str, An
 
 def records(rows: List[Dict[str, Any]], ids: Sequence[int], *, filters: Dict[str, Sequence[str]],
             statuses: Sequence[str], search: Optional[str], group_by: str, sort: str,
-            page: int, page_size: int) -> Dict[str, Any]:
+            page: int, page_size: int, date_field: Optional[str] = None,
+            date_from: Optional[date] = None, date_to: Optional[date] = None) -> Dict[str, Any]:
     """`rows` are the dashboard's cases and offers the viewer may see; only those
-    in `ids` count, so nobody can read outside their own dashboard."""
+    in `ids` count, so nobody can read outside their own dashboard. The date
+    range (on `date_field`) narrows the selection itself, so facets and counts
+    follow it."""
     wanted = set(int(i) for i in ids)
-    base = [r for r in rows if r["candidate_job_id"] in wanted]
+    base = [r for r in rows if r["candidate_job_id"] in wanted
+            and in_date_range(r, date_field, date_from, date_to)]
     q = (search or "").strip().lower()
     hits = [c for c in base if matches(c, filters, statuses, q)]
     page_size = max(1, min(int(page_size), MAX_PAGE_SIZE))

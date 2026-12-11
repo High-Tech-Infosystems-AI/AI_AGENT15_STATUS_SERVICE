@@ -32,6 +32,42 @@ DEFAULT_BANNER_EXPIRES_HOURS = 24
 ORG_SCOPED_TARGETS = {"all", "role"}
 
 
+# Events with no row in notification_events that still notify. Missing keys
+# take the defaults in handle_event (user target, push, campaigns domain).
+# Clawback verification (job service): org-scoped, to the org's admins and
+# super admins. `candidate_rejected` (reason dropped included) is configured in
+# notification_events and already goes to admins / super admins.
+_CLAWBACK_ADMINS = {
+    "target_type": "role",
+    "target_roles": "admin,super_admin",
+    "delivery_mode": "push",
+    "domain_type": "jobs",
+    "visibility": "restricted",
+    "priority": "medium",
+    "source_service": "job-service",
+}
+BUILTIN_EVENTS = {
+    "clawback_awaiting_verification": {
+        **_CLAWBACK_ADMINS,
+        "default_title_template": "Clawback awaiting verification: {candidate_name}",
+        "default_message_template": "{candidate_name} – {job_title} ({company_name}): the clawback period "
+                                    "ended on {completion_date}. Please verify the completion.",
+    },
+    "clawback_verified": {
+        **_CLAWBACK_ADMINS,
+        "default_title_template": "Clawback verified: {candidate_name}",
+        "default_message_template": "{candidate_name} – {job_title} ({company_name}): clawback completion "
+                                    "verified, completed on {completion_date}.",
+    },
+    "clawback_verification_rejected": {
+        **_CLAWBACK_ADMINS,
+        "default_title_template": "Clawback completion rejected: {candidate_name}",
+        "default_message_template": "{candidate_name} – {job_title} ({company_name}): the completion request "
+                                    "was rejected. Note: {note}",
+    },
+}
+
+
 def _extract_org_id(data: dict) -> Optional[int]:
     """Pull organization_id out of an event's data payload, tolerating string
     ints and missing values. Returns None when absent/invalid."""
@@ -228,10 +264,11 @@ def handle_event(
 
     Returns: (success, primary_notification_id_or_None, message)
     """
-    # 1. Look up event config (with built-in fallback for per-user campaign AI events)
+    # 1. Look up event config (with built-in fallback for per-user campaign AI
+    #    events and the clawback verification events)
     event_config = store.get_event_config(db, event_name)
     if not event_config:
-        builtin = {
+        builtin = BUILTIN_EVENTS.get(event_name) or {
             "email_template_ai_ready": {
                 "default_title_template": "Email template ready: {template_name}",
                 "default_message_template": "Your AI-generated email template \"{template_name}\" has been saved and is ready to review.",
@@ -261,21 +298,20 @@ def handle_event(
             logger.warning("Unknown or disabled event: %s", event_name)
             return False, None, f"Event '{event_name}' not found or disabled"
         from types import SimpleNamespace
-        event_config = SimpleNamespace(
-            default_title_template=builtin["default_title_template"],
-            default_message_template=builtin["default_message_template"],
-            target_type="user",
-            target_roles=None,
-            delivery_mode="push",
-            domain_type="campaigns",
-            visibility="private",
-            priority="normal",
-            source_service="campaign-service",
-            banner_expires_hours=None,
-            also_banner=0,
-            banner_title_template=None,
-            banner_message_template=None,
-        )
+        event_config = SimpleNamespace(**{
+            "target_type": "user",
+            "target_roles": None,
+            "delivery_mode": "push",
+            "domain_type": "campaigns",
+            "visibility": "private",
+            "priority": "normal",
+            "source_service": "campaign-service",
+            "banner_expires_hours": None,
+            "also_banner": 0,
+            "banner_title_template": None,
+            "banner_message_template": None,
+            **builtin,
+        })
 
     metadata = data.copy() if data else {}
 

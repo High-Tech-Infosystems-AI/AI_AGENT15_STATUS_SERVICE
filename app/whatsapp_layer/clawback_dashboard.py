@@ -5,6 +5,7 @@ shares the database, so cases are read directly, like `people`.
 """
 from __future__ import annotations
 
+import logging
 import math
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Set
@@ -14,6 +15,8 @@ from sqlalchemy.orm import Session
 
 from app.whatsapp_layer import clawback_engine as E
 from app.whatsapp_layer import today as TL
+
+logger = logging.getLogger("app_logger")
 
 MAX_CASES = 5000
 ENDING_SOON_DAYS = 7
@@ -25,10 +28,10 @@ PERIOD_BUCKETS = ((1, "1 day"), (10, "2-10 days"), (20, "11-20 days"), (30, "21-
 UNDER_A_DAY = "<1 day"
 OVER_90 = "90+ days"
 
-_CASES_SQL = text("""
+_CASES_SELECT = """
     SELECT cj.id, cj.job_id, c.candidate_id, c.candidate_name, c.assigned_to, c.created_by,
            j.title, j.company_id, co.company_name, j.cooling_period, s.joined_at,
-           s.cooling_period_closed,
+           s.cooling_period_closed, {completion_status} AS completion_status,
            (SELECT d.type FROM candidate_job_status d WHERE d.candidate_job_id = cj.id
              AND d.type IN ('rejected', 'dropped') ORDER BY d.id DESC LIMIT 1) AS ended_type,
            (SELECT COALESCE(d.rejected_at, d.created_at) FROM candidate_job_status d
@@ -42,11 +45,20 @@ _CASES_SQL = text("""
      WHERE s.type = 'joined' AND s.joined_at IS NOT NULL AND j.organization_id = :org
        AND j.deleted_at IS NULL AND j.cooling_period > 0
      ORDER BY s.joined_at DESC, s.id DESC LIMIT :limit
-""")
+"""
+_CASES_SQL = text(_CASES_SELECT.format(completion_status="s.completion_status"))
+# Until the job service has added candidate_job_status.completion_status.
+_CASES_SQL_LEGACY = text(_CASES_SELECT.format(completion_status="NULL"))
 
 
 def fetch_case_rows(db: Session, org: int) -> List[Dict[str, Any]]:
-    rows = db.execute(_CASES_SQL, {"org": org, "limit": MAX_CASES}).mappings().all()
+    params = {"org": org, "limit": MAX_CASES}
+    try:
+        with db.begin_nested():
+            rows = db.execute(_CASES_SQL, params).mappings().all()
+    except Exception as exc:   # column missing on a database the job service hasn't migrated
+        logger.warning("Clawback cases: completion_status unavailable (%s); reading without it", exc)
+        rows = db.execute(_CASES_SQL_LEGACY, params).mappings().all()
     seen: Set[int] = set()
     out = []
     for r in rows:
@@ -69,11 +81,23 @@ def _iso_date(value: Any) -> Optional[str]:
     return parsed.isoformat() if parsed else None
 
 
+def completion_status_of(row: Dict[str, Any]) -> Optional[str]:
+    """NULL + closed counts as verified (cases closed before verification existed)."""
+    status = (row.get("completion_status") or "").strip().lower() or None
+    if row.get("cooling_period_closed") and status in (None, "awaiting_verification"):
+        return "verified"
+    return status
+
+
 def _case_status(row: Dict[str, Any], days_pending: Optional[int]) -> str:
+    """Dropped wins over completed; awaiting verification comes before completed."""
     if row.get("ended_type"):
         return "dropped"
-    if row.get("cooling_period_closed"):
+    cs = completion_status_of(row)
+    if row.get("cooling_period_closed") or cs == "verified":
         return "completed"
+    if cs == "awaiting_verification":
+        return "awaiting_verification"
     return "cooling_ended" if days_pending == 0 else "in_cooling"
 
 
@@ -108,6 +132,7 @@ def build_case(row: Dict[str, Any], check: Optional[Dict[str, Any]], today: date
         "recruiter_user_id": int(rid) if rid else None,
         "recruiter_name": names.get(int(rid), "Unassigned") if rid else "Unassigned",
         "case_status": status,
+        "completion_status": completion_status_of(row),
         "period_bucket": period_bucket(item["cooling_period_days"]),
         # Which day after joining a dropped case ended on (joining date is day 1).
         "drop_day": drop_day,
@@ -122,7 +147,9 @@ def build_case(row: Dict[str, Any], check: Optional[Dict[str, Any]], today: date
         "check_id": check.get("id"), "status": check.get("status"),
         "outcome": check.get("outcome"), "notes": check.get("notes"),
         "due_date": check["due_date"].isoformat() if check.get("due_date") else None,
-        "overdue": bool(check.get("due_date") and check["due_date"] < today
+        # A case past its completion date, completed or dropped has nothing overdue.
+        "overdue": bool(status == "in_cooling" and check.get("due_date")
+                        and check["due_date"] < today
                         and check.get("status") in ("pending", "missed")),
         "action": check.get("stage_label") or "Check-in",
         "link": "",
@@ -140,7 +167,7 @@ def build_offer(item: Dict[str, Any], today: date, names: Dict[int, str]) -> Dic
         "company_name": item.get("company_name") or "-",
         "recruiter_user_id": int(rid) if rid else None,
         "recruiter_name": names.get(int(rid), "Unassigned") if rid else "Unassigned",
-        "case_status": "offer_accepted",
+        "case_status": "offer_accepted", "completion_status": None,
         "period_bucket": period_bucket(float(item.get("cooling_period_days") or 0)),
         "drop_day": None, "drop_day_bucket": None, "finished_at": None, "day_number": None,
         "progress": "offer accepted", "check_id": None, "status": None, "outcome": None,
@@ -155,11 +182,16 @@ def alerts_for(case: Dict[str, Any], today: date) -> List[str]:
         return []
     out = []
     due = E.parse_date(case.get("due_date"))
+    ended = case["case_status"] in ("cooling_ended", "awaiting_verification")
     if case["status"] in ("pending", "missed") and due is not None:
-        out.append("overdue" if due < today else "due_today")
+        if due < today:
+            if not ended:          # nothing is overdue once the period has ended
+                out.append("overdue")
+        else:
+            out.append("due_today")
     if case["outcome"] in ("at_risk", "not_reachable"):
         out.append("at_risk")
-    if case["case_status"] == "cooling_ended":
+    if ended:
         out.append("final_pending")
     elif case["days_pending"] is not None and case["days_pending"] <= ENDING_SOON_DAYS:
         out.append("ending_soon")

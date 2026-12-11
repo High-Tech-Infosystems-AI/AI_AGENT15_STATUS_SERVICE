@@ -68,11 +68,35 @@ def _candidate(e: Dict[str, Any], base_url: Optional[str], today: date) -> Dict[
     }
 
 
+def live_case_ids(items_by_cj: Dict[int, Dict[str, Any]], today: date) -> Set[int]:
+    """Cases still running today: in the active feed, not verified / closed,
+    and before their completion date."""
+    return {cj for cj, item in items_by_cj.items() if not E.case_ended(item, today)}
+
+
+def open_check_is_stale(status: Optional[str], due: Optional[date], cj: Optional[int],
+                        items_by_cj: Dict[int, Dict[str, Any]], today: date) -> bool:
+    """An open (pending / missed) check of a case that has ended, been completed
+    or been dropped. The day-0 completion check due today still shows."""
+    if status not in ("pending", "missed"):
+        return False
+    item = items_by_cj.get(int(cj)) if cj is not None else None
+    if not E.case_ended(item, today):
+        return False
+    comp = E.completion_date_of(item) if item and not E.is_closed(item) else None
+    return not (comp and due == comp == today)
+
+
 def _overdue(db: Session, org: int, today: date, base_url: Optional[str],
              scope: Optional[Set[int]], items_by_cj: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Open checks from earlier days, for cases that are still running. A case
+    that has ended, been completed or been dropped lists nothing overdue."""
     from app.whatsapp_layer.models import ClawbackHealthCheck as H
+    live = live_case_ids(items_by_cj, today)
+    if not live:
+        return []
     q = db.query(H).filter(H.organization_id == org, H.status.in_(("pending", "missed")),
-                           H.due_date < today)
+                           H.due_date < today, H.candidate_job_id.in_(sorted(live)))
     if scope is not None:
         q = q.filter(H.recruiter_user_id.in_(list(scope)))
     return [{
@@ -106,7 +130,8 @@ def _checks_between(db: Session, org: int, start: date, end: date, today: date,
         "due_date": c.due_date.isoformat(),
         "overdue": c.due_date < today and c.status in ("pending", "missed"),
         "link": V.check_link(base_url, c.id), "recruiter_user_id": c.recruiter_user_id,
-    } for c in q.order_by(H.due_date.desc(), H.id.asc()).limit(1000).all()]
+    } for c in q.order_by(H.due_date.desc(), H.id.asc()).limit(1000).all()
+        if not open_check_is_stale(c.status, c.due_date, c.candidate_job_id, items_by_cj, today)]
 
 
 def build_today(db: Session, org: int, scope: Optional[Set[int]],
