@@ -106,9 +106,9 @@ class NotificationWSManager:
                 pubsub = r.pubsub()
 
                 # Subscribe to broadcast + banner channels
-                pubsub.subscribe("notif:broadcast", "notif:banner")
+                pubsub.subscribe(redis_manager.channel("notif:broadcast"), redis_manager.channel("notif:banner"))
                 # Pattern subscribe for per-user channels
-                pubsub.psubscribe("notif:user:*")
+                pubsub.psubscribe(redis_manager.channel("notif:user:*"))
 
                 logger.info("Redis Pub/Sub listener started for notifications")
 
@@ -131,11 +131,11 @@ class NotificationWSManager:
                     # Route based on channel.
                     # For broadcast + per-user channels we inspect the payload's
                     # delivery_mode so logs go out as type="log" (not "notification").
-                    if channel == "notif:broadcast":
+                    if channel == redis_manager.channel("notif:broadcast"):
                         msg_type = self._msg_type_for(payload)
                         await self.broadcast({"type": msg_type, "data": payload})
 
-                    elif channel == "notif:banner":
+                    elif channel == redis_manager.channel("notif:banner"):
                         # Banner events: route to specific recipients only.
                         # Payload format: {"type": "banner", "action": "create|expire", "data": {..., "recipient_ids": [...]}}
                         data_field = payload.get("data") if isinstance(payload, dict) else None
@@ -155,7 +155,7 @@ class NotificationWSManager:
                             # Backward-compat fallback: no recipient_ids → broadcast (e.g. system banners)
                             await self.broadcast(payload)
 
-                    elif channel.startswith("notif:user:"):
+                    elif channel.startswith(redis_manager.channel("notif:user:")):
                         try:
                             user_id = int(channel.split(":")[-1])
                             # Distinguish meta messages from notifications

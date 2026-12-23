@@ -100,6 +100,23 @@ def fetch_clawback_item(organization_id: Optional[int],
     return None
 
 
+def fetch_clawback_events(candidate_id: str, job_id: int,
+                          organization_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Job-service clawback remarks and state changes for one case:
+    GET {JOB_SERVICE_URL}/internal/v1/clawback/{candidate_id}/{job_id}/events
+    → {"items": [{"at", "kind", "title", "detail", "actor", "status"}]}."""
+    from urllib.parse import quote
+    service = "Job service"
+    url = (f"{_base('JOB_SERVICE_URL', service)}/internal/v1/clawback/"
+           f"{quote(str(candidate_id), safe='')}/{int(job_id)}/events")
+    params = {"organization_id": organization_id} if organization_id is not None else None
+    body = _call(service, "GET", url, params=params)
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list):
+        raise ServiceClientError(service, "response has no 'items' list")
+    return items
+
+
 # ---------------------------------------------------------------------------
 # Org service — hierarchy subordinates
 # ---------------------------------------------------------------------------

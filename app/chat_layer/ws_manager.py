@@ -57,7 +57,7 @@ class ChatWSManager:
             try:
                 r = redis_manager.get_pubsub_redis()
                 pubsub = r.pubsub()
-                pubsub.psubscribe("chat:user:*")
+                pubsub.psubscribe(redis_manager.channel("chat:user:*"))
                 logger.info("Chat Redis subscriber started")
                 while True:
                     msg = await loop.run_in_executor(None, _poll, pubsub)
@@ -65,7 +65,7 @@ class ChatWSManager:
                         continue
                     channel = msg.get("channel", "")
                     data_str = msg.get("data", "")
-                    if not isinstance(data_str, str) or not channel.startswith("chat:user:"):
+                    if not isinstance(data_str, str) or not channel.startswith(redis_manager.channel("chat:user:")):
                         continue
                     try:
                         payload = json.loads(data_str)

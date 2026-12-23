@@ -39,7 +39,7 @@ def _publish_event(user_id: int, type_: str, data: Dict[str, Any]) -> None:
         client = redis_manager.get_notification_redis()
         frame = {"type": type_, "data": data,
                  "timestamp": datetime.utcnow().isoformat() + "Z"}
-        client.publish(f"chat:user:{user_id}", json.dumps(frame, default=str))
+        client.publish(redis_manager.channel(f"chat:user:{user_id}"), json.dumps(frame, default=str))
     except Exception as exc:
         logger.warning("ai event publish failed: %s", exc)
 

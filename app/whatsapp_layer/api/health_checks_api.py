@@ -25,6 +25,7 @@ from app.whatsapp_layer.api.common import get_scoped, paginate, read_org, unproc
 from app.whatsapp_layer.models import ClawbackHealthCheck as H, WhatsAppMessageLog as L
 from app.whatsapp_layer import clawback_dashboard as dashboard_data, sender, today as today_list
 from app.whatsapp_layer import clawback_records as R
+from app.whatsapp_layer import clawback_timeline as clawback_timeline_data
 from app.whatsapp_layer.schemas import DashboardRecords, HealthCheckRecord, TodayMessage, TodayNotify
 
 logger = logging.getLogger("app_logger")
@@ -220,6 +221,12 @@ def clawback_dashboard_records(body: DashboardRecords, organization_id: Optional
     bad = [s for s in body.statuses if s not in R.STATUSES]
     if bad:
         errs.append({"field": "statuses", "message": f"Unknown: {', '.join(bad)}"})
+    if body.date_field and body.date_field not in R.DATE_FIELDS:
+        errs.append({"field": "date_field", "message": f"One of {', '.join(R.DATE_FIELDS)}"})
+    if (body.date_from or body.date_to) and not body.date_field:
+        errs.append({"field": "date_field", "message": "Required with date_from / date_to"})
+    if body.date_from and body.date_to and body.date_to < body.date_from:
+        errs.append({"field": "date_to", "message": "Must be on or after date_from"})
     if errs:
         unprocessable(errs)
     try:
@@ -230,7 +237,59 @@ def clawback_dashboard_records(body: DashboardRecords, organization_id: Optional
     return R.records(data["cases"] + data["offers"], body.ids,
                      filters={d: getattr(body, d) for d in R.DIMENSIONS},
                      statuses=body.statuses, search=body.search, group_by=body.group_by,
-                     sort=body.sort or sorts[0], page=body.page, page_size=body.page_size)
+                     sort=body.sort or sorts[0], page=body.page, page_size=body.page_size,
+                     date_field=body.date_field, date_from=body.date_from, date_to=body.date_to)
+
+
+_CASE_SQL = text("""
+    SELECT j.organization_id, c.assigned_to, c.created_by
+      FROM job_openings j
+      LEFT JOIN candidate_jobs cj ON cj.job_id = j.id AND cj.candidate_id = :cand
+      LEFT JOIN candidates c ON c.candidate_id = cj.candidate_id
+     WHERE j.id = :job LIMIT 1
+""")
+
+
+def _case_owner(db: Session, candidate_id: str, job_id: int):
+    """(organization_id, recruiter) of a case from the shared database, or None
+    when it can't be read."""
+    try:
+        row = db.execute(_CASE_SQL, {"cand": candidate_id, "job": job_id}).first()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Timeline: case lookup failed for %s/%s: %s", candidate_id, job_id, exc)
+        return None
+    if row is None:
+        return (None, None)
+    rid = row[1] or row[2]
+    return (int(row[0]) if row[0] is not None else None, int(rid) if rid else None)
+
+
+@router.get("/timeline")
+def clawback_timeline(candidate_id: str = Query(..., min_length=1, max_length=64),
+                      job_id: int = Query(..., ge=1),
+                      organization_id: Optional[int] = Query(None),
+                      ctx: AuthCtx = Depends(get_auth_ctx), db: Session = Depends(get_db)):
+    """One case's history, oldest first: check-ins and outcomes, WhatsApp
+    messages, and the job service's remarks and state changes."""
+    ctx.require(VIEW)
+    org = read_org(organization_id, ctx)
+    owner = _case_owner(db, candidate_id, job_id)
+    if owner is not None and owner[0] is not None and owner[0] != org:
+        raise HTTPException(404, "Case not found")
+    visible = visible_recruiters(ctx, org)
+    if visible is not None:
+        recs = {owner[1]} if owner and owner[1] else set()
+        recs |= {r for (r,) in db.query(H.recruiter_user_id).filter(
+            H.organization_id == org, H.candidate_id == candidate_id, H.job_id == job_id).distinct()}
+        if not (recs & visible):
+            raise HTTPException(403, "This case belongs to someone outside your team")
+    data = clawback_timeline_data.build_timeline(db, org, candidate_id, job_id)
+    if owner is None or owner[0] is None:
+        # Ownership unknown: only show the job service's part next to our own records.
+        if not any(i["kind"] in ("checkin", "outcome", "message") for i in data["items"]):
+            data["items"] = []
+    return data
 
 
 @router.post("/today/notify")
@@ -280,7 +339,7 @@ def clawback_summary(candidate_job_ids: str = Query(...),
                  if int(i.get("candidate_job_id") or 0) in ids}
     except Exception as exc:
         logger.warning("clawback-summary: job service unavailable (%s); next_reminder_date omitted", exc)
-        items = {}
+        items = None
     rules = [E.as_rule_spec(r) for r in E.active_rules(db, org)]
     working_days = E.get_settings(db, org).working_days or E.DEFAULT_WORKING_DAYS
 
@@ -294,7 +353,9 @@ def clawback_summary(candidate_job_ids: str = Query(...),
     today_check = {c.candidate_job_id: c for c in checks if c.due_date == today}
     open_checks: Dict[int, int] = {}
     for c in checks:
-        if c.status in ("pending", "missed"):
+        if c.status in ("pending", "missed") and not (
+                items is not None and today_list.open_check_is_stale(
+                    c.status, c.due_date, c.candidate_job_id, items, today)):
             open_checks[c.candidate_job_id] = open_checks.get(c.candidate_job_id, 0) + 1
         if c.due_date == today:
             sent_today.add(c.candidate_job_id)
@@ -302,7 +363,7 @@ def clawback_summary(candidate_job_ids: str = Query(...),
     out = []
     for cj in ids:
         nxt = None
-        if cj in items:
+        if items and cj in items:
             # Today's reminder is "next" until today's check exists.
             start = today + timedelta(days=1) if cj in sent_today else today
             d = E.next_reminder_date(rules, items[cj], start, working_days=working_days)

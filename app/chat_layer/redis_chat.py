@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from app.chat_layer import user_info_cache
+from app.notification_layer import redis_manager
 from app.notification_layer.redis_manager import get_notification_redis
 
 logger = logging.getLogger("app_logger")
@@ -27,7 +28,7 @@ def _get_redis():
 
 
 def _channel(user_id: int) -> str:
-    return f"chat:user:{user_id}"
+    return redis_manager.channel(f"chat:user:{user_id}")
 
 
 def _now_iso() -> str:

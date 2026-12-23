@@ -11,11 +11,40 @@ import json
 import logging
 from typing import Optional, List
 
+import os
+
 import redis
 
 from app.core import settings
 
 logger = logging.getLogger("app_logger")
+
+
+def _pubsub_prefix() -> str:
+    """Redis pub/sub ignores the database number: every client on the server
+    hears every channel, whatever `REDIS_DB` it selected. Staging and prod
+    share one Redis server (db 1 and db 0), so without a prefix a staging
+    notification reached the same user id's browser on prod. Channels are
+    therefore scoped per environment: `REDIS_PUBSUB_PREFIX` when set,
+    otherwise "" for db 0 (prod keeps its channel names) and "db<N>:" for
+    any other database."""
+    explicit = os.getenv("REDIS_PUBSUB_PREFIX")
+    if explicit is not None:
+        return explicit
+    try:
+        db = int(settings.REDIS_DB or 0)
+    except (TypeError, ValueError):
+        db = 0
+    return "" if db == 0 else f"db{db}:"
+
+
+PUBSUB_PREFIX = _pubsub_prefix()
+
+
+def channel(name: str) -> str:
+    """The environment-scoped name of a pub/sub channel or pattern,
+    e.g. channel("notif:user:7") or channel("chat:user:*")."""
+    return f"{PUBSUB_PREFIX}{name}"
 
 _redis_client: Optional[redis.Redis] = None
 _pubsub_client: Optional[redis.Redis] = None
@@ -67,16 +96,16 @@ def publish_to_user(user_id: int, payload: dict, unread_count: Optional[int] = N
     """
     try:
         client = get_notification_redis()
-        channel = f"notif:user:{user_id}"
+        user_channel = channel(f"notif:user:{user_id}")
         # Embed unread_count in payload for clients that read it inline
         enriched = dict(payload)
         if unread_count is not None:
             enriched["unread_count"] = unread_count
-        client.publish(channel, json.dumps(enriched, default=str))
+        client.publish(user_channel, json.dumps(enriched, default=str))
 
         # Also publish a dedicated unread_count event so listeners can update the badge
         if unread_count is not None:
-            client.publish(channel, json.dumps({
+            client.publish(user_channel, json.dumps({
                 "_meta": "unread_count",
                 "user_id": user_id,
                 "count": unread_count,
@@ -118,11 +147,11 @@ def publish_to_users(user_ids: List[int], payload: dict, unread_counts: Optional
                     enriched["unread_count"] = cnt.get("push", 0)
                 else:
                     enriched["unread_count"] = cnt
-            pipe.publish(f"notif:user:{uid}", json.dumps(enriched, default=str))
+            pipe.publish(channel(f"notif:user:{uid}"), json.dumps(enriched, default=str))
             # Dedicated unread_count event with per-mode breakdown
             if unread_counts and uid in unread_counts:
                 pipe.publish(
-                    f"notif:user:{uid}",
+                    channel(f"notif:user:{uid}"),
                     json.dumps(_unread_count_payload(uid, unread_counts[uid]), default=str),
                 )
         pipe.execute()
@@ -137,13 +166,13 @@ def publish_broadcast(payload: dict, user_unread_counts: Optional[dict] = None) 
     """
     try:
         client = get_notification_redis()
-        client.publish("notif:broadcast", json.dumps(payload, default=str))
+        client.publish(channel("notif:broadcast"), json.dumps(payload, default=str))
 
         if user_unread_counts:
             pipe = client.pipeline(transaction=False)
             for uid, counts in user_unread_counts.items():
                 pipe.publish(
-                    f"notif:user:{uid}",
+                    channel(f"notif:user:{uid}"),
                     json.dumps(_unread_count_payload(uid, counts), default=str),
                 )
             pipe.execute()
@@ -156,7 +185,7 @@ def publish_banner(action: str, payload: dict) -> None:
     try:
         client = get_notification_redis()
         message = {"type": "banner", "action": action, "data": payload}
-        client.publish("notif:banner", json.dumps(message, default=str))
+        client.publish(channel("notif:banner"), json.dumps(message, default=str))
     except Exception as e:
         logger.error("Failed to publish banner: %s", e)
 
@@ -179,7 +208,7 @@ def publish_unread_count(user_id: int, count: int, by_mode: Optional[dict] = Non
             payload["log"] = by_mode.get("log", 0)
             payload["total"] = by_mode.get("total", 0)
         client.publish(
-            f"notif:user:{user_id}",
+            channel(f"notif:user:{user_id}"),
             json.dumps(payload, default=str),
         )
     except Exception as e:
@@ -205,7 +234,7 @@ def publish_banner_snapshots(user_id_to_banners: dict) -> None:
                 "user_id": uid,
                 "data": banners,
             }
-            pipe.publish(f"notif:user:{uid}", json.dumps(payload, default=str))
+            pipe.publish(channel(f"notif:user:{uid}"), json.dumps(payload, default=str))
         pipe.execute()
     except Exception as e:
         logger.error("Failed to publish banner snapshots: %s", e)

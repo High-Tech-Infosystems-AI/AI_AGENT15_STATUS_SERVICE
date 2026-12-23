@@ -78,6 +78,10 @@ celery_app.conf.update(
             "task": "app.whatsapp_layer.tasks.mark_missed_health_checks",
             "schedule": crontab(minute=5),  # hourly
         },
+        "wa-sweep-ended-health-checks": {
+            "task": "app.whatsapp_layer.tasks.sweep_ended_health_checks",
+            "schedule": crontab(minute=40, hour=0),  # daily, 00:40 UTC (06:10 IST)
+        },
         "wa-poll-whatsapp-batches": {
             "task": "app.whatsapp_layer.tasks.poll_whatsapp_batches",
             "schedule": 300.0,  # every 5 min (also sends due retries)
