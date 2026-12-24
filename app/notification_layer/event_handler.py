@@ -80,6 +80,30 @@ BUILTIN_EVENTS = {
         "default_message_template": "The clawback period has ended for {count} of your candidates. "
                                     "Open Clawbacks → Period over to mark them completed.",
     },
+    # Drop approval: a recruiter's (or team lead's) Dropped waits for an admin.
+    "clawback_drop_requested": {
+        **_CLAWBACK_ADMINS,
+        "default_title_template": "Drop to approve: {candidate_name}",
+        "default_message_template": "{user_name} asked to drop {candidate_name} – {job_title} ({company_name}), "
+                                    "dropped on {drop_date}. {note} Open Clawbacks → Drop requests "
+                                    "to approve or reject it.",
+    },
+    "clawback_drop_approved": {
+        **_CLAWBACK_ADMINS,
+        "target_type": "user",
+        "target_roles": None,
+        "default_title_template": "Drop approved: {candidate_name}",
+        "default_message_template": "{user_name} approved dropping {candidate_name} – {job_title} "
+                                    "({company_name}). The clawback is closed.",
+    },
+    "clawback_drop_rejected": {
+        **_CLAWBACK_ADMINS,
+        "target_type": "user",
+        "target_roles": None,
+        "default_title_template": "Drop rejected: {candidate_name}",
+        "default_message_template": "{user_name} rejected the drop of {candidate_name} – {job_title} "
+                                    "({company_name}). {note} The clawback carries on.",
+    },
     "clawback_verified": {
         **_CLAWBACK_ADMINS,
         "default_title_template": "Clawback verified: {candidate_name}",
