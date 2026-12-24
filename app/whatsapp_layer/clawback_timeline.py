@@ -69,32 +69,67 @@ def _actor(uid: Optional[int], names: Dict[int, str]) -> Optional[Dict[str, Any]
     return {"id": int(uid), "name": names.get(int(uid))} if uid else None
 
 
-def check_items(checks, names: Dict[int, str]) -> List[Dict[str, Any]]:
+def _local_date(value: Optional[datetime], tz_name: Optional[str]) -> Optional[date]:
+    """A naive-UTC timestamp's day in the org's timezone."""
+    if value is None:
+        return None
+    from app.whatsapp_layer.clawback_engine import local_now
+    return local_now(tz_name, value).date()
+
+
+def check_items(checks, names: Dict[int, str], tz_name: Optional[str] = None,
+                cutoff: str = "23:00") -> List[Dict[str, Any]]:
+    """Each check as "due" (and, once recorded, "outcome") items. A check
+    recorded after its due date says how many days late; one closed by a later
+    call says which call covered it."""
     out: List[Dict[str, Any]] = []
+    done = sorted(((c, _local_date(c.recorded_at, tz_name)) for c in checks
+                   if c.status == "done" and c.recorded_at),
+                  key=lambda x: x[0].recorded_at)
     for c in checks:
         label = c.stage_label or "Check-in"
         day = f" (day {c.day_number})" if c.day_number is not None else ""
         detail = None
         status = c.status
+        recorded_on = _local_date(c.recorded_at, tz_name) if c.status == "done" else None
+        late_days = ((recorded_on - c.due_date).days
+                     if recorded_on and c.due_date and recorded_on > c.due_date else 0)
+        covered = None
         if c.status == "cancelled" and c.cancelled_reason == "superseded":
             # Not called on its day; a later call covered it. It still counts as missed.
-            status, detail = "missed", "Not recorded on time. Covered by a later call"
+            by = next(((d, on) for d, on in done if d.id != c.id and on and c.due_date and on >= c.due_date),
+                      None)
+            if by:
+                covered = {"check_id": by[0].id, "day_number": by[0].day_number,
+                           "recorded_on": by[1].isoformat(),
+                           "late_days": (by[1] - c.due_date).days if c.due_date else None}
+            status = "missed"
+            detail = (f"Not recorded on its day. Covered by the call on {by[1].strftime('%d %b %Y')}"
+                      if by else "Not recorded on time. Covered by a later call")
         elif c.status == "cancelled":
             reason = c.cancelled_reason or ""
             detail = f"Cancelled: {_CANCEL_LABELS.get(reason, reason or 'no reason given')}"
         elif c.status == "missed":
-            detail = "Not recorded by the cut-off"
+            detail = f"Not recorded by {cutoff} on its due date"
+        elif late_days:
+            detail = f"Recorded {late_days} day{'s' if late_days != 1 else ''} late, on {recorded_on.strftime('%d %b %Y')}"
+        timing = {"recorded_at": _iso(c.recorded_at) if c.status == "done" else None,
+                  "recorded_on": recorded_on.isoformat() if recorded_on else None,
+                  "recorded_by_name": names.get(int(c.recorded_by)) if c.recorded_by else None,
+                  "late_days": late_days, "covered_by": covered}
         out.append({"at": _iso(c.due_date), "kind": "checkin", "title": f"{label} due{day}",
                     "detail": detail, "actor": _actor(c.recruiter_user_id, names),
                     "status": status, "check_status": c.status,
                     "cancelled_reason": c.cancelled_reason, "check_id": c.id, "day_number": c.day_number,
                     "due_date": c.due_date.isoformat() if c.due_date else None,
-                    "label": label, "outcome": c.outcome})
+                    "label": label, "outcome": c.outcome, **timing})
         if c.status == "done" or c.outcome:
             out.append({"at": _iso(c.recorded_at or c.updated_at or c.due_date), "kind": "outcome",
                         "title": f"{label}: {_OUTCOME_LABELS.get(c.outcome, c.outcome or 'recorded')}",
                         "detail": c.notes or None, "actor": _actor(c.recorded_by, names),
-                        "status": c.outcome})
+                        "status": c.outcome, "check_id": c.id, "day_number": c.day_number,
+                        "due_date": c.due_date.isoformat() if c.due_date else None,
+                        "late_days": late_days})
     return out
 
 
@@ -165,7 +200,11 @@ def build_timeline(db: Session, org: int, candidate_id: str, job_id: int,
                  and check_ids & {int(x) for x in (lg.health_check_ids or []) if str(x).isdigit()}]
     names = people.user_names(db, [c.recruiter_user_id for c in checks]
                               + [c.recorded_by for c in checks] + [lg.created_by for lg in logs])
-    items = check_items(checks, names) + message_items(logs)
+    from app.whatsapp_layer.clawback_engine import get_settings
+    st = get_settings(db, org, create=False)
+    tz_name = getattr(st, "timezone", None)
+    cutoff = getattr(st, "missed_check_cutoff_time", None) or "23:00"
+    items = check_items(checks, names, tz_name, cutoff) + message_items(logs)
     for it in items:
         if it["kind"] == "message" and it["actor"]:
             it["actor"]["name"] = names.get(it["actor"]["id"])
@@ -194,4 +233,6 @@ def build_timeline(db: Session, org: int, candidate_id: str, job_id: int,
                 items.append(end)
         except Exception as exc:
             logger.info("Clawback timeline: no period end for %s/%s: %s", candidate_id, job_id, exc)
-    return {"items": sort_items(items), "job_events_available": job_ok}
+    return {"items": sort_items(items), "job_events_available": job_ok,
+            # How check-ins turn missed / overdue, for the history to explain itself.
+            "rules": {"missed_cutoff": cutoff, "timezone": tz_name}}
