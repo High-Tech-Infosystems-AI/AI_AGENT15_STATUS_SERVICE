@@ -50,16 +50,35 @@ BUILTIN_EVENTS = {
     "clawback_awaiting_verification": {
         **_CLAWBACK_ADMINS,
         "default_title_template": "Clawback awaiting verification: {candidate_name}",
-        "default_message_template": "{candidate_name} – {job_title} ({company_name}): the clawback period "
-                                    "ended on {completion_date}. Please verify the completion.",
+        "default_message_template": "{candidate_name} – {job_title} ({company_name}): {user_name} marked the "
+                                    "clawback completed on {completion_date}. Please verify or reject it.",
     },
     # One digest per org when a sweep moves many cases at once (first run
     # after deploy, or after downtime) instead of one push per case.
     "clawback_awaiting_verification_summary": {
         **_CLAWBACK_ADMINS,
         "default_title_template": "{count} clawback cases awaiting verification",
-        "default_message_template": "The clawback period has ended for {count} candidates. "
-                                    "Open Check-ins → Awaiting verification to review them.",
+        "default_message_template": "{count} clawbacks were marked completed. "
+                                    "Open Clawbacks → Awaiting verification to review them.",
+    },
+    # To the recruiter who owns the candidate (job service sends `user_ids`):
+    # the period ended, so they mark it completed and an admin verifies it.
+    "clawback_period_over": {
+        **_CLAWBACK_ADMINS,
+        "target_type": "user",
+        "target_roles": None,
+        "default_title_template": "Clawback period over: {candidate_name}",
+        "default_message_template": "{candidate_name} – {job_title} ({company_name}): the clawback period "
+                                    "ended on {completion_date}. Open Clawbacks → Period over and mark it "
+                                    "completed so an admin can verify it.",
+    },
+    "clawback_period_over_summary": {
+        **_CLAWBACK_ADMINS,
+        "target_type": "user",
+        "target_roles": None,
+        "default_title_template": "{count} clawbacks to mark completed",
+        "default_message_template": "The clawback period has ended for {count} of your candidates. "
+                                    "Open Clawbacks → Period over to mark them completed.",
     },
     "clawback_verified": {
         **_CLAWBACK_ADMINS,
