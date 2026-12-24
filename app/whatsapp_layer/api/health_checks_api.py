@@ -164,9 +164,23 @@ def record_health_check(check_id: int, body: HealthCheckRecord,
     chk.notes = body.notes
     chk.recorded_by = ctx.user_id
     chk.recorded_at = datetime.utcnow()
+    supersede_earlier_checks(db, chk, _today(db, chk.organization_id))
     db.commit()
     db.refresh(chk)
     return serialize_checks(db, [chk])[0]
+
+
+def supersede_earlier_checks(db: Session, chk, today: date) -> int:
+    """A call made today covers every check of the case that is still open
+    and due by today, so those stop showing as overdue. Later checks stay."""
+    n = 0
+    for other in (db.query(H).filter(H.candidate_job_id == chk.candidate_job_id,
+                                     H.organization_id == chk.organization_id,
+                                     H.id != chk.id, H.status.in_(("pending", "missed")),
+                                     H.due_date <= today).all()):
+        other.status, other.cancelled_reason = "cancelled", "superseded"
+        n += 1
+    return n
 
 
 def _require_manager_of(ctx: AuthCtx, org: int, recruiter_user_id: int) -> None:
