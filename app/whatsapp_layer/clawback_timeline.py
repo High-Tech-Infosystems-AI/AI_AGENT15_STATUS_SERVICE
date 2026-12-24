@@ -75,14 +75,21 @@ def check_items(checks, names: Dict[int, str]) -> List[Dict[str, Any]]:
         label = c.stage_label or "Check-in"
         day = f" (day {c.day_number})" if c.day_number is not None else ""
         detail = None
-        if c.status == "cancelled":
+        status = c.status
+        if c.status == "cancelled" and c.cancelled_reason == "superseded":
+            # Not called on its day; a later call covered it. It still counts as missed.
+            status, detail = "missed", "Not recorded on time. Covered by a later call"
+        elif c.status == "cancelled":
             reason = c.cancelled_reason or ""
             detail = f"Cancelled: {_CANCEL_LABELS.get(reason, reason or 'no reason given')}"
         elif c.status == "missed":
             detail = "Not recorded by the cut-off"
         out.append({"at": _iso(c.due_date), "kind": "checkin", "title": f"{label} due{day}",
                     "detail": detail, "actor": _actor(c.recruiter_user_id, names),
-                    "status": c.status})
+                    "status": status, "check_status": c.status,
+                    "cancelled_reason": c.cancelled_reason, "check_id": c.id, "day_number": c.day_number,
+                    "due_date": c.due_date.isoformat() if c.due_date else None,
+                    "label": label, "outcome": c.outcome})
         if c.status == "done" or c.outcome:
             out.append({"at": _iso(c.recorded_at or c.updated_at or c.due_date), "kind": "outcome",
                         "title": f"{label}: {_OUTCOME_LABELS.get(c.outcome, c.outcome or 'recorded')}",
@@ -118,8 +125,22 @@ def _clean_job_item(it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "detail": it.get("detail"), "actor": actor, "status": it.get("status")}
 
 
+def period_end_item(item: Optional[Dict[str, Any]], today: date) -> Optional[Dict[str, Any]]:
+    """The clawback period's end as a milestone, upcoming or reached."""
+    from app.whatsapp_layer.clawback_engine import completion_date_of
+    comp = completion_date_of(item) if item else None
+    if not comp:
+        return None
+    ahead = comp > today
+    return {"at": _iso(comp), "kind": "state", "milestone": True,
+            "title": "Clawback period ends" if ahead else "Clawback period ended",
+            "detail": f"{(comp - today).days} days to go" if ahead else None,
+            "actor": None, "status": "upcoming" if ahead else None}
+
+
 def build_timeline(db: Session, org: int, candidate_id: str, job_id: int,
-                   fetch_job_events=None) -> Dict[str, Any]:
+                   fetch_job_events=None, fetch_case_item=None,
+                   today: Optional[date] = None) -> Dict[str, Any]:
     """Local checks + messages for the case, merged with the job service's
     events. The job service failing leaves its part out (logged)."""
     from app.whatsapp_layer import clients, people
@@ -160,4 +181,17 @@ def build_timeline(db: Session, org: int, candidate_id: str, job_id: int,
         job_ok = False
         logger.warning("Clawback timeline: job service events unavailable for %s/%s: %s",
                        candidate_id, job_id, exc)
+    for it in items:
+        if it["kind"] == "state":
+            it.setdefault("milestone", True)
+    cj = next((c.candidate_job_id for c in checks if c.candidate_job_id), None)
+    if cj:
+        try:
+            item = (fetch_case_item or clients.fetch_clawback_item)(org, cj)
+            end = period_end_item(item, today or datetime.utcnow().date())
+            if end and not any(i["kind"] == "state" and i["title"].startswith(("Completion verified", "Dropped"))
+                               for i in items):
+                items.append(end)
+        except Exception as exc:
+            logger.info("Clawback timeline: no period end for %s/%s: %s", candidate_id, job_id, exc)
     return {"items": sort_items(items), "job_events_available": job_ok}
