@@ -398,3 +398,31 @@ def test_timeline_endpoint_scopes_org_and_team(wa_db, monkeypatch):
         monkeypatch.setattr(api, "_case_owner", lambda db, c, j: (ORG + 1, 7))
         api.clawback_timeline("C1", 9, None, _ctx(admin=True), wa_db)
     assert err.value.status_code == 404
+
+
+
+def test_timeline_says_when_a_check_was_recorded_late_and_what_covered_the_missed_ones(wa_db, monkeypatch):
+    """RUTIK KAMBLE (prod, 23 Dec): day 7 and day 8 recorded weeks late, the
+    later ones closed by that call. The history must say so."""
+    db = wa_db
+    monkeypatch.setattr("app.whatsapp_layer.people.user_names", lambda _db, ids: {7: "Khushi"})
+    _check(db, 1, date(2026, 11, 7), "done", day=7, outcome="engaged", recorded_by=7,
+           recorded_at=datetime(2026, 12, 23, 12, 58))          # 18:28 IST
+    _check(db, 1, date(2026, 11, 8), "done", day=8, outcome="not_reachable", recorded_by=7,
+           recorded_at=datetime(2026, 12, 23, 12, 58, 30))
+    _check(db, 1, date(2026, 11, 15), "cancelled", day=15, cancelled_reason="superseded")
+    _check(db, 1, date(2026, 12, 30), "done", day=60, outcome="engaged", recorded_by=7,
+           recorded_at=datetime(2026, 12, 30, 5, 0))            # on its day
+    data = TL.build_timeline(db, ORG, "C1", 9, fetch_job_events=lambda c, j, o: [],
+                             fetch_case_item=lambda o, cj: None)
+    checks = {i["day_number"]: i for i in data["items"] if i["kind"] == "checkin"}
+    assert checks[7]["late_days"] == 46 and checks[7]["recorded_on"] == "2026-12-23"
+    assert checks[7]["detail"] == "Recorded 46 days late, on 23 Dec 2026"
+    assert checks[7]["recorded_by_name"] == "Khushi"
+    assert checks[15]["status"] == "missed" and checks[15]["covered_by"]["recorded_on"] == "2026-12-23"
+    assert checks[15]["covered_by"]["late_days"] == 38
+    assert checks[15]["detail"] == "Not recorded on its day. Covered by the call on 23 Dec 2026"
+    assert checks[60]["late_days"] == 0 and checks[60]["detail"] is None
+    outcome7 = next(i for i in data["items"] if i["kind"] == "outcome" and i["day_number"] == 7)
+    assert outcome7["late_days"] == 46
+    assert data["rules"]["missed_cutoff"] == "23:00"
