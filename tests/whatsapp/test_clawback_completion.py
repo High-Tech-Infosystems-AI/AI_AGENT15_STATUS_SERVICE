@@ -260,9 +260,30 @@ def test_timeline_without_the_job_service_still_returns_local_items(wa_db, monke
 
     def boom(*_a):
         raise RuntimeError("down")
-    data = TL.build_timeline(db, ORG, "C1", 9, fetch_job_events=boom)
+    data = TL.build_timeline(db, ORG, "C1", 9, fetch_job_events=boom,
+                             fetch_case_item=lambda o, cj: None)
     assert [i["kind"] for i in data["items"]] == ["checkin"]
+    assert data["items"][0]["day_number"] is not None and data["items"][0]["due_date"] == "2026-09-01"
     assert data["job_events_available"] is False
+
+
+def test_timeline_marks_milestones_and_the_upcoming_period_end(wa_db, monkeypatch):
+    db = wa_db
+    monkeypatch.setattr("app.whatsapp_layer.people.user_names", lambda _db, ids: {})
+    _check(db, 1, date(2026, 9, 1), "missed")
+    _check(db, 1, date(2026, 9, 8), "cancelled", cancelled_reason="superseded")
+    joined = [{"at": "2026-08-20T06:00:00Z", "kind": "state", "title": "Joined", "status": "joined"}]
+    item = {"candidate_job_id": 1, "joined_at": "2026-08-20", "clawback_completion_date": "2026-11-18"}
+    data = TL.build_timeline(db, ORG, "C1", 9, fetch_job_events=lambda c, j, o: joined,
+                             fetch_case_item=lambda o, cj: item, today=date(2026, 10, 1))
+    got = [(i["title"], i.get("milestone"), i["status"]) for i in data["items"]]
+    assert got[0] == ("Joined", True, "joined")
+    assert got[-1] == ("Clawback period ends", True, "upcoming")
+    assert data["items"][-1]["detail"] == "48 days to go"
+    assert data["items"][1].get("milestone") is None
+    covered = data["items"][2]
+    assert (covered["status"], covered["check_status"]) == ("missed", "cancelled")
+    assert covered["detail"] == "Not recorded on time. Covered by a later call"
 
 
 # --- Records date filter ---------------------------------------------------------
