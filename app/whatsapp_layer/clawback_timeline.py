@@ -32,7 +32,8 @@ _OUTCOME_LABELS = {"engaged": "Engaged", "at_risk": "At risk", "not_reachable": 
 _CANCEL_LABELS = {"completed": "case completed", "verified": "case completed",
                   "rejected": "candidate rejected", "dropped": "candidate dropped",
                   "case_closed": "case closed", "period_ended": "clawback period ended",
-                  "joined": "joining details changed", "joined_updated": "joining details changed"}
+                  "joined": "joining details changed", "joined_updated": "joining details changed",
+                  "superseded": "covered by a later call"}
 
 
 def _iso(value: Any) -> Optional[str]:
